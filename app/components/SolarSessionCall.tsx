@@ -43,10 +43,45 @@ export default function SolarSessionCall({
   const [channel, setChannel] = useState(defaultChannel);
   const [langs] = useState(() => parseLangPair(languagePair));
   const [langIdx, setLangIdx] = useState(0);
+  const [copied, setCopied] = useState(false);
   const engineStarted = useRef(false);
 
   const activeLang = LANGUAGES[langs[langIdx]] ?? langs[langIdx];
   const stage = STAGES[solar.stage];
+
+  // Prefill room name from URL query parameter ?room=XYZ
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const params = new URLSearchParams(window.location.search);
+      const r = params.get("room");
+      if (r) {
+        setChannel(r.toLowerCase().trim());
+      }
+    }
+  }, []);
+
+  const generateRandomRoom = useCallback(() => {
+    const num = Math.floor(1000 + Math.random() * 9000);
+    setChannel(`solar-${num}`);
+  }, []);
+
+  const getInviteUrl = useCallback(() => {
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      url.searchParams.set("room", channel);
+      return url.toString();
+    }
+    return "";
+  }, [channel]);
+
+  const copyInviteLink = useCallback(() => {
+    const url = getInviteUrl();
+    if (url && typeof navigator !== "undefined") {
+      navigator.clipboard.writeText(url);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    }
+  }, [getInviteUrl]);
 
   // Start the solar engine once connected
   useEffect(() => {
@@ -133,10 +168,32 @@ export default function SolarSessionCall({
                 placeholder="my-room"
                 className="flex-1 bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-white placeholder:text-white/20 text-sm outline-none focus:border-orange-500/50 transition-colors"
               />
+              <button
+                type="button"
+                onClick={generateRandomRoom}
+                className="px-3 bg-white/5 border border-white/10 rounded-xl text-white/60 hover:text-white hover:bg-white/10 text-xs font-mono transition-colors"
+                title="Generate random room ID"
+              >
+                Random
+              </button>
             </div>
-            <p className="text-white/30 text-xs px-1">
-              Share the same room name with another browser tab to test two-user calls.
-            </p>
+            {channel.trim() && (
+              <button
+                type="button"
+                onClick={copyInviteLink}
+                className="text-left text-orange-500/80 hover:text-orange-400 text-xs mt-1 transition-colors flex items-center gap-1.5"
+              >
+                <span>📎 {copied ? "Invite Link Copied!" : "Copy Invite Link"}</span>
+              </button>
+            )}
+          </div>
+
+          {/* Device / Echo warning tip */}
+          <div className="rounded-xl bg-blue-500/5 border border-blue-500/10 p-3 text-white/40 text-xs flex flex-col gap-1.5 leading-relaxed">
+            <span className="text-white/60 font-semibold uppercase tracking-wider text-[10px]">💡 Multi-Device Test Tip</span>
+            <span>
+              Open the invite link on another device. For the best echo-free experience when devices are in the same room, please use **headphones** or mute the speaker on one of the devices.
+            </span>
           </div>
 
           {/* Error */}
