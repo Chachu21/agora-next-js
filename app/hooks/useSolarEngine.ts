@@ -2,81 +2,57 @@
  * useSolarEngine.ts
  *
  * Custom hook implementing the 4-stage "Solar Session" procedural audio engine.
- * All Web Audio API work happens here, completely decoupled from the UI layer.
  *
- * Stage flow (auto-advancing):
- *   Dawn (1) → Noon (2) → Dusk (3) → Sunset (4)
- *
- * Night Switch: resets back to Dawn instantly, regardless of current stage.
+ * Routing remote user stream (agoraTrack) directly inside the Web Audio API graph:
+ * - Stage 1 (Dawn): Remote stream plays unfiltered. Sub-bass sine wave (100 Hz @ -40 dBFS) plays.
+ * - Stage 2 (Noon): Complete silence. Remote stream is disconnected/muted, all oscillators killed.
+ * - Stage 3 (Dusk): Remote stream plays unfiltered. One-shot 150 Hz sine pulse with a 3 s envelope plays.
+ * - Stage 4 (Sunset): Remote stream passes through a 5 kHz High-Pass Filter (HPF).
+ *                    Q (brightness) is modulated over time. Gain remains constant.
  */
 
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-// ─── Constants ────────────────────────────────────────────────────────────────
-
-/** Duration (ms) each stage lasts before auto-advancing. */
 const STAGE_DURATIONS_MS: Record<SolarStage, number> = {
-  dawn: 8_000,   // Stage 1: low-freq sine
-  noon: 6_000,   // Stage 2: absolute silence
-  dusk: 5_000,   // Stage 3: 150 Hz breathe pulse (3-second envelope)
-  sunset: 10_000, // Stage 4: HPF brightness modulation
+  dawn: 8_000,
+  noon: 6_000,
+  dusk: 5_000,
+  sunset: 10_000,
 };
 
-/** -40 dBFS as a linear gain value.  gain = 10^(dBFS / 20) */
 const DB_NEGATIVE_40_LINEAR = Math.pow(10, -40 / 20); // ≈ 0.01
 
 export type SolarStage = "dawn" | "noon" | "dusk" | "sunset";
 
 export interface SolarEngineState {
-  /** Current stage name */
   stage: SolarStage;
-  /** Whether the Night Switch is active */
   nightMode: boolean;
-  /** Toggle Night Switch — immediately resets to Dawn */
   toggleNightMode: () => void;
-  /** Start the engine (call once Agora track is ready) */
   start: () => void;
-  /** Stop all audio and tear down the AudioContext */
   stop: () => void;
-  /** Attach the Agora MediaStreamTrack so Stage 4 can filter it */
-  attachAgoraTrack: (track: MediaStreamTrack) => void;
+  attachAgoraTrack: (track: MediaStreamTrack | null) => void;
 }
-
-// ─── Hook ─────────────────────────────────────────────────────────────────────
 
 export function useSolarEngine(): SolarEngineState {
   const [stage, setStage] = useState<SolarStage>("dawn");
   const [nightMode, setNightMode] = useState(false);
 
-  // AudioContext lives for the lifetime of the call.
   const ctxRef = useRef<AudioContext | null>(null);
-
-  // Refs for currently active nodes — we need to disconnect them on stage changes.
-  const activeNodesRef = useRef<AudioNode[]>([]);
-  const stageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const runningRef = useRef(false);
 
-  // Optional Agora MediaStreamTrack (for Stage 4 HPF).
+  // Active procedural generators (oscillators, local envelope nodes) to disconnect/stop
+  const activeGeneratorsRef = useRef<AudioNode[]>([]);
+  const stageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Remote participant stream nodes
   const agoraTrackRef = useRef<MediaStreamTrack | null>(null);
-  const agoraSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const remoteSourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
 
-  // ── Helpers ────────────────────────────────────────────────────────────────
+  // Main output gain node that connects to speakers (ctx.destination)
+  const mainGainNodeRef = useRef<GainNode | null>(null);
 
-  /** Disconnect and clear all active nodes. */
-  const clearNodes = useCallback(() => {
-    for (const node of activeNodesRef.current) {
-      try {
-        node.disconnect();
-      } catch {
-        /* already disconnected */
-      }
-    }
-    activeNodesRef.current = [];
-  }, []);
-
-  /** Cancel the stage-advance timer. */
   const clearTimer = useCallback(() => {
     if (stageTimerRef.current) {
       clearTimeout(stageTimerRef.current);
@@ -84,7 +60,15 @@ export function useSolarEngine(): SolarEngineState {
     }
   }, []);
 
-  /** Lazily create (or reuse) the shared AudioContext. */
+  const clearGenerators = useCallback(() => {
+    for (const node of activeGeneratorsRef.current) {
+      try {
+        node.disconnect();
+      } catch {}
+    }
+    activeGeneratorsRef.current = [];
+  }, []);
+
   const getCtx = useCallback((): AudioContext => {
     if (!ctxRef.current || ctxRef.current.state === "closed") {
       ctxRef.current = new AudioContext();
@@ -95,158 +79,151 @@ export function useSolarEngine(): SolarEngineState {
     return ctxRef.current;
   }, []);
 
-  // ── Stage implementations ─────────────────────────────────────────────────
-
-  /**
-   * STAGE 1 — Dawn
-   * Sub-bass sine oscillator between 80–120 Hz, output at exactly -40 dBFS.
-   */
-  const runDawn = useCallback(() => {
+  const initGraph = useCallback(() => {
     const ctx = getCtx();
-    clearNodes();
+    if (!mainGainNodeRef.current) {
+      const mainGain = ctx.createGain();
+      mainGain.gain.setValueAtTime(1.0, ctx.currentTime);
+      mainGain.connect(ctx.destination);
+      mainGainNodeRef.current = mainGain;
+    }
+    return { ctx, mainGain: mainGainNodeRef.current };
+  }, [getCtx]);
 
-    // Oscillator at 100 Hz (midpoint of 80–120 Hz range).
+  // Re-route the remote participant's source node depending on the active stage.
+  // This ensures that we hear them normally in 1 and 3, filtered in 4, and absolute silence in 2.
+  const routeRemoteStream = useCallback((currentStage: SolarStage) => {
+    const { ctx, mainGain } = initGraph();
+
+    // Clean up old connections first
+    if (remoteSourceNodeRef.current) {
+      try {
+        remoteSourceNodeRef.current.disconnect();
+      } catch {}
+    }
+
+    if (!agoraTrackRef.current) return;
+
+    // Create the source node if it doesn't exist
+    if (!remoteSourceNodeRef.current) {
+      const stream = new MediaStream([agoraTrackRef.current]);
+      remoteSourceNodeRef.current = ctx.createMediaStreamSource(stream);
+    }
+
+    const source = remoteSourceNodeRef.current;
+
+    switch (currentStage) {
+      case "dawn":
+      case "dusk":
+        // Route unfiltered
+        mainGain.gain.setValueAtTime(1.0, ctx.currentTime);
+        source.connect(mainGain);
+        break;
+
+      case "noon":
+        // Complete silence (mute main output)
+        mainGain.gain.setValueAtTime(0.0, ctx.currentTime);
+        break;
+
+      case "sunset": {
+        // Route through a strict 5 kHz High-Pass Filter
+        mainGain.gain.setValueAtTime(1.0, ctx.currentTime);
+
+        const hpf = ctx.createBiquadFilter();
+        hpf.type = "highpass";
+        hpf.frequency.setValueAtTime(5000, ctx.currentTime);
+
+        // Modulate brightness by ramping Q factor over time
+        const now = ctx.currentTime;
+        hpf.Q.setValueAtTime(0.707, now);
+        hpf.Q.linearRampToValueAtTime(8.0, now + 4.0);
+        hpf.Q.linearRampToValueAtTime(0.707, now + 8.0);
+
+        source.connect(hpf);
+        hpf.connect(mainGain);
+
+        // Store filter node in activeGenerators so it is cleaned up on stage transition
+        activeGeneratorsRef.current.push(hpf);
+        break;
+      }
+    }
+  }, [initGraph]);
+
+  // ── Stage generators ──────────────────────────────────────────────────────
+
+  const runDawn = useCallback(() => {
+    const { ctx } = initGraph();
+    clearGenerators();
+    routeRemoteStream("dawn");
+
     const osc = ctx.createOscillator();
     osc.type = "sine";
-    osc.frequency.value = 100; // Hz — within [80, 120]
+    osc.frequency.setValueAtTime(100, ctx.currentTime); // sub-bass 100 Hz
 
-    // Gain node pinned to -40 dBFS.
     const gain = ctx.createGain();
-    gain.gain.setValueAtTime(DB_NEGATIVE_40_LINEAR, ctx.currentTime);
+    gain.gain.setValueAtTime(DB_NEGATIVE_40_LINEAR, ctx.currentTime); // -40 dBFS
 
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start();
 
-    activeNodesRef.current = [osc, gain];
-  }, [getCtx, clearNodes]);
+    activeGeneratorsRef.current.push(osc, gain);
+  }, [initGraph, clearGenerators, routeRemoteStream]);
 
-  /**
-   * STAGE 2 — Noon
-   * Absolute silence: kill all nodes and suspend the context.
-   */
   const runNoon = useCallback(() => {
-    clearNodes();
-    // Disconnect Agora source too, if active.
-    if (agoraSourceRef.current) {
-      try {
-        agoraSourceRef.current.disconnect();
-      } catch {
-        /* no-op */
-      }
-      agoraSourceRef.current = null;
-    }
+    clearGenerators();
+    routeRemoteStream("noon");
     ctxRef.current?.suspend();
-  }, [clearNodes]);
+  }, [clearGenerators, routeRemoteStream]);
 
-  /**
-   * STAGE 3 — Dusk
-   * One-shot 150 Hz sine pulse with a 3-second breathe envelope (ramp up then down).
-   */
   const runDusk = useCallback(() => {
-    const ctx = getCtx();
-    clearNodes();
+    const { ctx } = initGraph();
+    clearGenerators();
+    routeRemoteStream("dusk");
 
     const osc = ctx.createOscillator();
     osc.type = "sine";
-    osc.frequency.value = 150; // midpoint pulse at exactly 150 Hz
+    osc.frequency.setValueAtTime(150, ctx.currentTime); // 150 Hz midpoint pulse
 
     const gain = ctx.createGain();
     const now = ctx.currentTime;
-    // Silence → peak → silence over 3 seconds.
     gain.gain.setValueAtTime(0, now);
-    // Linear ramp to -6 dBFS peak in 1.5 s (half of 3 s).
+    // Linear rise to -6 dBFS peak at 1.5 seconds, then exponential decay by 3 seconds
     gain.gain.linearRampToValueAtTime(Math.pow(10, -6 / 20), now + 1.5);
-    // Exponential ramp back to near-zero by 3 s.
     gain.gain.exponentialRampToValueAtTime(0.0001, now + 3.0);
-    // Kill the oscillator just after the envelope ends.
+
     osc.stop(now + 3.05);
 
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start(now);
 
-    activeNodesRef.current = [osc, gain];
-  }, [getCtx, clearNodes]);
+    activeGeneratorsRef.current.push(osc, gain);
+  }, [initGraph, clearGenerators, routeRemoteStream]);
 
-  /**
-   * STAGE 4 — Sunset
-   * Attaches a High-Pass Filter at 5 kHz on the Agora stream and modulates
-   * its Q (resonance) over time to create a "brightness" effect.
-   * Baseline gain is held constant; only the spectral shape changes.
-   */
   const runSunset = useCallback(() => {
-    const ctx = getCtx();
-    clearNodes();
-
-    if (!agoraTrackRef.current) {
-      // No Agora track yet — just keep silence so the stage still runs.
-      return;
-    }
-
-    // Create a MediaStream from the Agora track.
-    const stream = new MediaStream([agoraTrackRef.current]);
-    const source = ctx.createMediaStreamSource(stream);
-    agoraSourceRef.current = source;
-
-    // High-Pass Filter at strict 5 kHz cutoff.
-    const hpf = ctx.createBiquadFilter();
-    hpf.type = "highpass";
-    hpf.frequency.value = 5_000; // Hz — strict requirement
-
-    // Constant-gain node (0 dBFS = gain 1.0) — brightness changes via HPF Q only.
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(1.0, ctx.currentTime);
-
-    // Animate brightness by modulating the filter Q (0.707 → 8 → 0.707).
-    const now = ctx.currentTime;
-    hpf.Q.setValueAtTime(0.707, now);              // flat (Butterworth)
-    hpf.Q.linearRampToValueAtTime(8, now + 4);     // sharpen resonance
-    hpf.Q.linearRampToValueAtTime(0.707, now + 8); // return to flat
-
-    source.connect(hpf);
-    hpf.connect(gain);
-    gain.connect(ctx.destination);
-
-    activeNodesRef.current = [source, hpf, gain];
-  }, [getCtx, clearNodes]);
+    clearGenerators();
+    routeRemoteStream("sunset");
+  }, [clearGenerators, routeRemoteStream]);
 
   // ── State machine ──────────────────────────────────────────────────────────
 
   const STAGE_ORDER: SolarStage[] = ["dawn", "noon", "dusk", "sunset"];
 
-  const advanceStage = useCallback(
-    (current: SolarStage) => {
-      const idx = STAGE_ORDER.indexOf(current);
-      // Loop back to dawn after sunset.
-      return STAGE_ORDER[(idx + 1) % STAGE_ORDER.length];
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    []
-  );
+  const advanceStage = useCallback((current: SolarStage) => {
+    const idx = STAGE_ORDER.indexOf(current);
+    return STAGE_ORDER[(idx + 1) % STAGE_ORDER.length];
+  }, []);
 
-  /** Run the appropriate audio function for the given stage. */
-  const activateStage = useCallback(
-    (s: SolarStage) => {
-      switch (s) {
-        case "dawn":
-          runDawn();
-          break;
-        case "noon":
-          runNoon();
-          break;
-        case "dusk":
-          runDusk();
-          break;
-        case "sunset":
-          runSunset();
-          break;
-      }
-    },
-    [runDawn, runNoon, runDusk, runSunset]
-  );
+  const activateStage = useCallback((s: SolarStage) => {
+    switch (s) {
+      case "dawn":   runDawn();   break;
+      case "noon":   runNoon();   break;
+      case "dusk":   runDusk();   break;
+      case "sunset": runSunset(); break;
+    }
+  }, [runDawn, runNoon, runDusk, runSunset]);
 
-  // Main effect: whenever `stage` changes, activate audio and schedule next.
   useEffect(() => {
     if (!runningRef.current) return;
 
@@ -274,40 +251,59 @@ export function useSolarEngine(): SolarEngineState {
   const stop = useCallback(() => {
     runningRef.current = false;
     clearTimer();
-    clearNodes();
-    if (agoraSourceRef.current) {
+    clearGenerators();
+
+    if (remoteSourceNodeRef.current) {
       try {
-        agoraSourceRef.current.disconnect();
-      } catch {
-        /* no-op */
-      }
-      agoraSourceRef.current = null;
+        remoteSourceNodeRef.current.disconnect();
+      } catch {}
+      remoteSourceNodeRef.current = null;
+    }
+    if (mainGainNodeRef.current) {
+      try {
+        mainGainNodeRef.current.disconnect();
+      } catch {}
+      mainGainNodeRef.current = null;
     }
     if (ctxRef.current && ctxRef.current.state !== "closed") {
       ctxRef.current.close();
+      ctxRef.current = null;
     }
-  }, [clearTimer, clearNodes]);
+  }, [clearTimer, clearGenerators]);
 
   const toggleNightMode = useCallback(() => {
     setNightMode((prev) => {
       const entering = !prev;
       if (entering) {
-        // Night Switch: immediately reset to Dawn.
         clearTimer();
-        clearNodes();
+        clearGenerators();
         setStage("dawn");
-        // Re-trigger the dawn stage after state updates settle.
         setTimeout(() => {
           if (runningRef.current) activateStage("dawn");
         }, 50);
       }
       return entering;
     });
-  }, [clearTimer, clearNodes, activateStage]);
+  }, [clearTimer, clearGenerators, activateStage]);
 
-  const attachAgoraTrack = useCallback((track: MediaStreamTrack) => {
+  const attachAgoraTrack = useCallback((track: MediaStreamTrack | null) => {
     agoraTrackRef.current = track;
-  }, []);
+    if (track === null) {
+      if (remoteSourceNodeRef.current) {
+        try { remoteSourceNodeRef.current.disconnect(); } catch {}
+        remoteSourceNodeRef.current = null;
+      }
+    } else if (runningRef.current) {
+      // Re-trigger the active stage routing to hook up the newly attached track
+      routeRemoteStream(stage);
+    }
+  }, [stage, routeRemoteStream]);
+
+  useEffect(() => {
+    return () => {
+      stop();
+    };
+  }, [stop]);
 
   return {
     stage,

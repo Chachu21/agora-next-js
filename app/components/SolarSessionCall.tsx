@@ -46,14 +46,22 @@ export default function SolarSessionCall({
   const activeLang = LANGUAGES[langs[langIdx]] ?? langs[langIdx];
   const stage = STAGES[solar.stage];
 
-  // Wire Agora track → Solar engine once connected
+  // Start the solar engine once connected
   useEffect(() => {
-    if (agora.status === "connected" && agora.localMediaTrack && !engineStarted.current) {
+    if (agora.status === "connected" && !engineStarted.current) {
       engineStarted.current = true;
-      solar.attachAgoraTrack(agora.localMediaTrack);
       solar.start();
     }
-  }, [agora.status, agora.localMediaTrack, solar]);
+  }, [agora.status, solar]);
+
+  // Dynamically feed the remote track into the solar engine as users join/leave
+  useEffect(() => {
+    if (agora.status === "connected") {
+      solar.attachAgoraTrack(agora.remoteMediaTrack);
+    } else {
+      solar.attachAgoraTrack(null);
+    }
+  }, [agora.status, agora.remoteMediaTrack, solar]);
 
   const handleJoin = useCallback(async () => {
     if (!channel.trim()) return;
