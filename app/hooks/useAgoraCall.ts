@@ -49,6 +49,10 @@ export function useAgoraCall(config?: AgoraCallConfig): AgoraCallState {
   const volTimerRef    = useRef<ReturnType<typeof setInterval> | null>(null);
   // Store remote audio elements so we can switch their sink
   const remoteAudioEls = useRef<Map<string | number, HTMLAudioElement>>(new Map());
+  // Tracks how each remote user's audio is being played back
+  const remoteAudioModeRef = useRef<Map<string | number, "native" | "custom">>(new Map());
+  // Keep references to remote user objects so we can restart native playback
+  const remoteUsersRef = useRef<Map<string | number, IAgoraRTCRemoteUser>>(new Map());
 
   const getSdk = useCallback(async (): Promise<IAgoraRTC> => {
     if (!sdkRef.current) {
@@ -69,69 +73,21 @@ export function useAgoraCall(config?: AgoraCallConfig): AgoraCallState {
     setLocalVolume(0);
   }, []);
 
-  /** Set sink ID on all tracked remote audio elements */
-  const applyOutputDevice = useCallback(async (speaker: boolean) => {
-    const devices = await navigator.mediaDevices.enumerateDevices().catch(() => [] as MediaDeviceInfo[]);
-    let sinkId: string | null = null;
-
-    if (speaker) {
-      // Speaker mode → default output (empty string). On iOS with a
-      // WebRTC session this explicitly routes to the loudspeaker.
-      sinkId = "";
-    } else {
-      // Earpiece mode → find the receiver/earpiece device
-      const earpiece = devices.find(d =>
-        d.kind === "audiooutput" &&
-        /receiver|earpiece|handset|commun/i.test(d.label)
-      );
-      sinkId = earpiece?.deviceId ?? null; // null = leave natural routing
-    }
-
-    for (const el of remoteAudioEls.current.values()) {
-      const fn = (el as HTMLAudioElement & { setSinkId?: (id: string, info?: unknown) => Promise<void> }).setSinkId;
-      if (typeof fn === "function") {
-        // Only call setSinkId when we have an explicit target.
-        // When sinkId is null we skip the call, letting the system use
-        // its natural audio route (earpiece on iOS with WebRTC).
-        if (sinkId !== null) {
-          await fn.call(el, sinkId).catch(() => {});
-        }
-      }
-    }
-  }, []);
-
-  /** Play remote audio track via a managed <audio> element for sink control */
+  /** Play remote audio using Agora's native routing (earpiece on iOS). */
   const playRemoteTrack = useCallback(async (user: IAgoraRTCRemoteUser) => {
     if (!user.audioTrack) return;
 
-    // Remove old element if any
+    // Clean up any previous custom element for this user
     const old = remoteAudioEls.current.get(user.uid);
-    if (old) { old.pause(); old.remove(); }
+    if (old) { old.pause(); old.remove(); remoteAudioEls.current.delete(user.uid); }
 
-    // Create a managed audio element
-    const el = document.createElement("audio");
-    el.autoplay = true;
-    el.style.display = "none";
-    document.body.appendChild(el);
-    remoteAudioEls.current.set(user.uid, el);
-
-    // Use Agora's getMediaStream to connect to our element
-    const stream = user.audioTrack.getMediaStreamTrack
-      ? new MediaStream([user.audioTrack.getMediaStreamTrack()])
-      : null;
-
-    if (stream) {
-      el.srcObject = stream;
-      el.play().catch(() => {});
-    } else {
-      user.audioTrack.play();
-    }
-
-    // IMPORTANT: Do NOT call applyOutputDevice here.
-    // Let the audio play through the system's natural route (earpiece on iOS
-    // when a WebRTC session is active, speaker on desktop). Calling
-    // setSinkId("") on initial playback overrides the natural earpiece routing
-    // on iOS. The user can toggle via the speaker button later.
+    // Start playback through the Agora SDK — this routes audio through the
+    // WebRTC audio session, which on iOS goes to the earpiece (like a phone
+    // call). Custom <audio> elements with a MediaStream always route to the
+    // speaker on iOS, so we only fall back to them when the user explicitly
+    // toggles to speaker mode.
+    user.audioTrack.play();
+    remoteAudioModeRef.current.set(user.uid, "native");
   }, []);
 
   // ── join ──────────────────────────────────────────────────────────────────
@@ -154,16 +110,23 @@ export function useAgoraCall(config?: AgoraCallConfig): AgoraCallState {
       const remoteMap = new Map<string | number, RemoteParticipant>();
       const syncRemotes = () => setRemoteParticipants(Array.from(remoteMap.values()));
 
-      client.on("user-joined",  (u: IAgoraRTCRemoteUser) => { remoteMap.set(u.uid, { uid: u.uid, isSpeaking: false }); syncRemotes(); });
+      client.on("user-joined",  (u: IAgoraRTCRemoteUser) => {
+        remoteUsersRef.current.set(u.uid, u);
+        remoteMap.set(u.uid, { uid: u.uid, isSpeaking: false });
+        syncRemotes();
+      });
       client.on("user-left",    (u: IAgoraRTCRemoteUser) => {
         const el = remoteAudioEls.current.get(u.uid);
         if (el) { el.pause(); el.remove(); remoteAudioEls.current.delete(u.uid); }
+        remoteAudioModeRef.current.delete(u.uid);
+        remoteUsersRef.current.delete(u.uid);
         remoteMap.delete(u.uid);
         syncRemotes();
       });
       client.on("user-published", async (u: IAgoraRTCRemoteUser, mediaType: "audio" | "video") => {
         await client.subscribe(u, mediaType);
         if (mediaType === "audio") {
+          remoteUsersRef.current.set(u.uid, u);
           await playRemoteTrack(u);
           remoteMap.set(u.uid, { uid: u.uid, isSpeaking: true });
           syncRemotes();
@@ -211,6 +174,8 @@ export function useAgoraCall(config?: AgoraCallConfig): AgoraCallState {
     // Clean up all remote audio elements
     for (const el of remoteAudioEls.current.values()) { el.pause(); el.remove(); }
     remoteAudioEls.current.clear();
+    remoteAudioModeRef.current.clear();
+    remoteUsersRef.current.clear();
     try {
       customTrackRef.current?.stop(); customTrackRef.current?.close(); customTrackRef.current = null;
       micRef.current?.stop(); micRef.current?.close(); micRef.current = null;
@@ -235,13 +200,65 @@ export function useAgoraCall(config?: AgoraCallConfig): AgoraCallState {
   const toggleSpeaker = useCallback(async () => {
     const next = !speakerMode;
     setSpeakerMode(next);
-    await applyOutputDevice(next);
-  }, [speakerMode, applyOutputDevice]);
+
+    // Hybrid approach: switch every remote user's playback between
+    // "native" (Agora SDK → earpiece on iOS) and "custom" (<audio> element
+    // with setSinkId → speaker).
+    for (const [uid, user] of remoteUsersRef.current.entries()) {
+      const mode = remoteAudioModeRef.current.get(uid);
+      const track = user.audioTrack;
+
+      if (next) {
+        // ── Switching to SPEAKER ──────────────────────────────────────────
+        if (mode === "native" && track) {
+          track.stop();                        // stop native playback
+
+          const el = document.createElement("audio");
+          el.autoplay = true;
+          el.style.display = "none";
+          document.body.appendChild(el);
+
+          const stream = track.getMediaStreamTrack
+            ? new MediaStream([track.getMediaStreamTrack()])
+            : null;
+
+          if (stream) {
+            el.srcObject = stream;
+            await el.play().catch(() => {});
+          }
+
+          remoteAudioEls.current.set(uid, el);
+          remoteAudioModeRef.current.set(uid, "custom");
+        }
+
+        // Route custom elements to the speaker (default device)
+        const el = remoteAudioEls.current.get(uid);
+        if (el && typeof (el as HTMLAudioElement & { setSinkId?: unknown }).setSinkId === "function") {
+          await (el as HTMLAudioElement & { setSinkId: (id: string) => Promise<void> })
+            .setSinkId("").catch(() => {});
+        }
+      } else {
+        // ── Switching to EARPIECE ─────────────────────────────────────────
+        if (mode === "custom") {
+          const el = remoteAudioEls.current.get(uid);
+          if (el) { el.pause(); el.remove(); remoteAudioEls.current.delete(uid); }
+
+          if (track) {
+            track.play();                       // resume native → earpiece
+          }
+          remoteAudioModeRef.current.set(uid, "native");
+        }
+      }
+    }
+  }, [speakerMode]);
 
   useEffect(() => {
     return () => {
       stopVolumePolling();
       for (const el of remoteAudioEls.current.values()) { el.pause(); el.remove(); }
+      remoteAudioEls.current.clear();
+      remoteAudioModeRef.current.clear();
+      remoteUsersRef.current.clear();
       customTrackRef.current?.stop(); customTrackRef.current?.close();
       micRef.current?.stop(); micRef.current?.close();
       clientRef.current?.leave().catch(() => {});
