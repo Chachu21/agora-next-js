@@ -17,16 +17,34 @@ function parseLangPair(pair: string): [string, string] {
 
 // ── Stage config ──────────────────────────────────────────────────────────────
 const STAGES: Record<SolarStage, { label: string; icon: string; color: string; desc: string }> = {
-  dawn:   { label: "Dawn",   icon: "🌅", color: "#f97316", desc: "100 Hz sub-bass · −40 dBFS" },
-  noon:   { label: "Noon",   icon: "☀️", color: "#facc15", desc: "Absolute silence" },
-  dusk:   { label: "Dusk",   icon: "🌇", color: "#a855f7", desc: "150 Hz breathe pulse · 3 s" },
-  sunset: { label: "Sunset", icon: "🌃", color: "#06b6d4", desc: "HPF 5 kHz · brightness mod" },
+  dawn:   { label: "Dawn",   icon: "🌅", color: "#f97316", desc: "Sub-bass sine wave 80–120 Hz · −40 dB" },
+  noon:   { label: "Noon",   icon: "☀️", color: "#facc15", desc: "Absolute silence · zero audio threads" },
+  dusk:   { label: "Dusk",   icon: "🌇", color: "#a855f7", desc: "One-shot 150 Hz · 3-second breathe envelope" },
+  sunset: { label: "Sunset", icon: "🌃", color: "#06b6d4", desc: "HPF at 5 kHz · brightness modulation only" },
 };
 
 function formatTime(s: number) {
   const m = Math.floor(s / 60);
   const sec = Math.floor(s % 60);
   return `${m}:${sec.toString().padStart(2, "0")}`;
+}
+
+function lerpColor(t: number): string {
+  const stops = [
+    { t: 0.0, r: 0xf9, g: 0x73, b: 0x16 }, // dawn  orange
+    { t: 0.5, r: 0xfa, g: 0xcc, b: 0x15 }, // noon  yellow
+    { t: 0.7, r: 0xa8, g: 0x55, b: 0xf7 }, // dusk  purple
+    { t: 1.0, r: 0x06, g: 0xb6, b: 0xd4 }, // sunset cyan
+  ];
+  const p = Math.max(0, Math.min(1, t));
+  let i = 0;
+  while (i < stops.length - 2 && stops[i + 1].t < p) i++;
+  const a = stops[i], b = stops[i + 1];
+  const k = b.t === a.t ? 0 : (p - a.t) / (b.t - a.t);
+  const r = Math.round(a.r + (b.r - a.r) * k);
+  const g = Math.round(a.g + (b.g - a.g) * k);
+  const bl = Math.round(a.b + (b.b - a.b) * k);
+  return `rgb(${r},${g},${bl})`;
 }
 
 // ── Props ─────────────────────────────────────────────────────────────────────
@@ -111,17 +129,8 @@ export default function SolarSessionCall({
     await agora.leave();
   }, [solar, agora]);
 
-  const [showSpeakerToggle, setShowSpeakerToggle] = useState(false);
-
-  useEffect(() => {
-    if (typeof window !== "undefined") {
-      const mq = window.matchMedia("(max-width: 768px)");
-      setShowSpeakerToggle(mq.matches);
-      const handler = (e: MediaQueryListEvent) => setShowSpeakerToggle(e.matches);
-      mq.addEventListener("change", handler);
-      return () => mq.removeEventListener("change", handler);
-    }
-  }, []);
+  // Speaker toggle only on desktop — mobile uses native audio routing (earpiece)
+  const showSpeakerToggle = !isMobile;
 
   // Auto-leave when call duration reaches 5 minutes (300 seconds)
   useEffect(() => {
@@ -255,9 +264,9 @@ export default function SolarSessionCall({
 
   return (
     <div className="min-h-screen bg-[#080810] flex flex-col items-center justify-center p-6 relative overflow-hidden">
-      {/* Ambient stage glow */}
-      <div className="absolute inset-0 pointer-events-none transition-all duration-2000"
-        style={{ background: `radial-gradient(ellipse 80% 60% at 50% 40%, ${stage.color}14, transparent 70%)` }} />
+      {/* Ambient glow — smoothly transitions across the 5 min session */}
+      <div className="absolute inset-0 pointer-events-none"
+        style={{ background: `radial-gradient(ellipse 80% 60% at 50% 40%, ${lerpColor(solar.elapsed / solar.totalDuration)}14, transparent 70%)` }} />
 
       <div className="relative z-10 w-full max-w-md flex flex-col gap-6">
 
@@ -311,24 +320,28 @@ export default function SolarSessionCall({
           ))}
         </div>
 
-        {/* Call progress bar */}
+        {/* Intensity envelope + progress */}
         <div className="flex flex-col gap-2">
+          {/* Time + Intensity badge */}
           <div className="flex justify-between items-center text-[10px] font-mono text-white/30">
             <span>{formatTime(solar.elapsed)}</span>
-            <div className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-white/5 border border-white/10 text-white/60 font-semibold tracking-wider text-[9px] uppercase">
-              <span>🎚️ Gain Envelope:</span>
-              <span className={solar.systemGainDb === -100 ? "text-red-400 font-bold animate-pulse" : "text-orange-400 font-mono font-bold"}>
-                {solar.systemGainDb === -100 ? "MUTED" : `${solar.systemGainDb} dB`}
-              </span>
-            </div>
+            <IntensityBadge intensity={solar.intensity} />
             <span>{formatTime(solar.totalDuration)}</span>
           </div>
+
+          {/* Sine‑wave envelope graph */}
+          <WaveformGraph
+            elapsed={solar.elapsed}
+            totalDuration={solar.totalDuration}
+          />
+
+          {/* Level meter (progress bar) */}
           <div className="w-full h-1.5 rounded-full bg-white/8 overflow-hidden">
             <div
-              className="h-full rounded-full transition-all duration-300"
+              className="h-full rounded-full transition-all duration-100"
               style={{
                 width: `${Math.min((solar.elapsed / solar.totalDuration) * 100, 100)}%`,
-                background: `linear-gradient(90deg, ${stage.color}80, ${stage.color})`,
+                background: `linear-gradient(90deg, #f97316, #facc15, #06b6d4)`,
               }}
             />
           </div>
@@ -401,6 +414,95 @@ function ParticipantCard({ label, volume, isMuted, isLocal, stageColor }: {
       </div>
       <span className="text-white/50 text-xs">{label}{isLocal ? " (you)" : ""}</span>
     </div>
+  );
+}
+
+// ── Intensity badge ────────────────────────────────────────────────────────────
+function IntensityBadge({ intensity }: { intensity: number }) {
+  const label =
+    intensity >= 100 ? "Peak" :
+    intensity >= 85  ? "Nearly there" :
+    intensity >= 70  ? "Settling" :
+    intensity >= 50  ? "Halfway" :
+    intensity >= 30  ? "Building" :
+    intensity >= 10  ? "Starting" :
+    intensity > 0    ? "Faint" :
+                      "Silent";
+  const color =
+    intensity >= 100 ? "#facc15" :
+    intensity >= 70  ? "#f97316" :
+    intensity >= 30  ? "#a855f7" :
+                      "#06b6d4";
+  return (
+    <div className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-white/5 border border-white/10">
+      <span className="text-white/40 text-[9px] uppercase tracking-wider">Intensity</span>
+      <span className="text-sm font-bold font-mono tabular-nums" style={{ color }}>
+        {intensity}%
+      </span>
+      <span className="text-white/30 text-[9px] uppercase tracking-wider">{label}</span>
+    </div>
+  );
+}
+
+// ── Sine‑wave envelope visualiser ──────────────────────────────────────────────
+function sineEnvelopeIntensity(elapsed: number, totalDuration: number): number {
+  const half = totalDuration * 0.5;  // 150 s
+  const plateauEnd = totalDuration * 0.7; // 210 s
+  const fadeLen = totalDuration * 0.3;    // 90 s
+  const t = Math.min(elapsed, totalDuration);
+  if (t < half) {
+    return Math.sin((t / half) * Math.PI / 2);
+  } else if (t < plateauEnd) {
+    return 1;
+  } else {
+    const ft = Math.min((t - plateauEnd) / fadeLen, 1);
+    return Math.cos(ft * Math.PI / 2);
+  }
+}
+
+function WaveformGraph({ elapsed, totalDuration }: {
+  elapsed: number; totalDuration: number;
+}) {
+  const w = 300, h = 48;
+
+  const pathD = (() => {
+    const pts: string[] = [];
+    const n = 120;
+    for (let i = 0; i <= n; i++) {
+      const t = (i / n) * totalDuration;
+      const v = sineEnvelopeIntensity(t, totalDuration);
+      pts.push(`${i === 0 ? 'M' : 'L'}${(i / n) * w},${h - v * h}`);
+    }
+    return pts.join(' ');
+  })();
+
+  const dotX = (Math.min(elapsed, totalDuration) / totalDuration) * w;
+  const dotV = sineEnvelopeIntensity(elapsed, totalDuration);
+  const dotY = h - dotV * h;
+
+  return (
+    <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-10" preserveAspectRatio="none">
+      {/* Phase guide lines */}
+      <line x1={w * 0.5} y1={h} x2={w * 0.5} y2={h - 6} stroke="#ffffff12" strokeWidth="1" />
+      <line x1={w * 0.7} y1={h} x2={w * 0.7} y2={h - 6} stroke="#ffffff12" strokeWidth="1" />
+      {/* Envelope curve */}
+      <path d={pathD} fill="none" stroke="url(#envGrad)" strokeWidth="1.5"
+        strokeLinecap="round" strokeLinejoin="round" />
+      {/* Live position dot */}
+      <circle cx={dotX} cy={dotY} r="3.5" fill="#fff" stroke="url(#envGrad)" strokeWidth="1.5"
+        style={{ transition: "cx 0.1s linear, cy 0.1s linear" }} />
+      {/* Phase labels */}
+      <text x={w * 0.25} y={h - 3} fill="#ffffff18" fontSize="8" textAnchor="middle" fontFamily="monospace">RISE</text>
+      <text x={w * 0.6}  y={h - 3} fill="#ffffff18" fontSize="8" textAnchor="middle" fontFamily="monospace">PEAK</text>
+      <text x={w * 0.85} y={h - 3} fill="#ffffff18" fontSize="8" textAnchor="middle" fontFamily="monospace">FADE</text>
+      <defs>
+        <linearGradient id="envGrad" x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0%"   stopColor="#f97316" />
+          <stop offset="50%"  stopColor="#facc15" />
+          <stop offset="100%" stopColor="#06b6d4" />
+        </linearGradient>
+      </defs>
+    </svg>
   );
 }
 

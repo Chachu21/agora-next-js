@@ -91,6 +91,16 @@ export function useAgoraCall(config?: AgoraCallConfig): AgoraCallState {
   /** Play remote audio track via a managed <audio> element for sink control */
   const playRemoteTrack = useCallback(async (user: IAgoraRTCRemoteUser, speaker: boolean) => {
     if (!user.audioTrack) return;
+
+    // On mobile, let Agora handle playback natively — this routes audio
+    // through the system's voice-call path (earpiece) like a normal phone call.
+    // Extracting the MediaStreamTrack and using our own <audio> element would
+    // break that routing and force audio through the speaker.
+    if (config?.isMobile) {
+      user.audioTrack.play();
+      return;
+    }
+
     // Remove old element if any
     const old = remoteAudioEls.current.get(user.uid);
     if (old) { old.pause(); old.remove(); }
@@ -114,11 +124,11 @@ export function useAgoraCall(config?: AgoraCallConfig): AgoraCallState {
       user.audioTrack.play();
     }
 
-    // Apply correct output device
+    // Apply correct output device (desktop only — mobile handled above)
     if (typeof (el as HTMLAudioElement & { setSinkId?: unknown }).setSinkId === "function") {
       await applyOutputDevice(speaker);
     }
-  }, [applyOutputDevice]);
+  }, [applyOutputDevice, config?.isMobile]);
 
   // ── join ──────────────────────────────────────────────────────────────────
   const join = useCallback(async (channel: string) => {
@@ -221,8 +231,10 @@ export function useAgoraCall(config?: AgoraCallConfig): AgoraCallState {
   const toggleSpeaker = useCallback(async () => {
     const next = !speakerMode;
     setSpeakerMode(next);
-    await applyOutputDevice(next);
-  }, [speakerMode, applyOutputDevice]);
+    if (!config?.isMobile) {
+      await applyOutputDevice(next);
+    }
+  }, [speakerMode, applyOutputDevice, config?.isMobile]);
 
   useEffect(() => {
     return () => {
