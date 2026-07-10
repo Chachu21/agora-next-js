@@ -3,12 +3,11 @@
  *
  * Custom hook implementing the 4-stage "Solar Session" procedural audio engine.
  *
- * Routing remote user stream (agoraTrack) directly inside the Web Audio API graph:
- * - Stage 1 (Dawn): Remote stream plays unfiltered. Sub-bass sine wave (100 Hz @ -40 dBFS) plays.
- * - Stage 2 (Noon): Complete silence. Remote stream is disconnected/muted, all oscillators killed.
- * - Stage 3 (Dusk): Remote stream plays unfiltered. One-shot 150 Hz sine pulse with a 3 s envelope plays.
- * - Stage 4 (Sunset): Remote stream passes through a 5 kHz High-Pass Filter (HPF).
- *                    Q (brightness) is modulated over time. Gain remains constant.
+ * Processes the local microphone track through a Web Audio API graph
+ * and exposes a `processedTrack` (MediaStreamTrack) to be published via Agora.
+ *
+ * This completely avoids mobile Safari/Chrome WebRTC audio routing bugs
+ * by using the standard Agora player for incoming remote audio.
  */
 
 "use client";
@@ -32,7 +31,7 @@ export interface SolarEngineState {
   toggleNightMode: () => void;
   start: () => void;
   stop: () => void;
-  attachAgoraTrack: (track: MediaStreamTrack | null) => void;
+  processMicTrack: (track: MediaStreamTrack | null) => MediaStreamTrack | null;
 }
 
 export function useSolarEngine(): SolarEngineState {
@@ -42,16 +41,18 @@ export function useSolarEngine(): SolarEngineState {
   const ctxRef = useRef<AudioContext | null>(null);
   const runningRef = useRef(false);
 
-  // Active procedural generators (oscillators, local envelope nodes) to disconnect/stop
-  const activeGeneratorsRef = useRef<AudioNode[]>([]);
+  // Procedural tone generator nodes (sub-bass / pulse)
+  const generatorNodesRef = useRef<AudioNode[]>([]);
   const stageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Remote participant stream nodes
-  const agoraTrackRef = useRef<MediaStreamTrack | null>(null);
-  const remoteSourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
-
-  // Main output gain node that connects to speakers (ctx.destination)
-  const mainGainNodeRef = useRef<GainNode | null>(null);
+  // Web Audio nodes for processing the microphone
+  const rawMicTrackRef = useRef<MediaStreamTrack | null>(null);
+  const micSourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const bypassGainNodeRef = useRef<GainNode | null>(null);
+  const hpfNodeRef = useRef<BiquadFilterNode | null>(null);
+  const hpfGainNodeRef = useRef<GainNode | null>(null);
+  const destinationNodeRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+  const processedTrackRef = useRef<MediaStreamTrack | null>(null);
 
   const clearTimer = useCallback(() => {
     if (stageTimerRef.current) {
@@ -61,12 +62,12 @@ export function useSolarEngine(): SolarEngineState {
   }, []);
 
   const clearGenerators = useCallback(() => {
-    for (const node of activeGeneratorsRef.current) {
+    for (const node of generatorNodesRef.current) {
       try {
         node.disconnect();
       } catch {}
     }
-    activeGeneratorsRef.current = [];
+    generatorNodesRef.current = [];
   }, []);
 
   const getCtx = useCallback((): AudioContext => {
@@ -79,86 +80,81 @@ export function useSolarEngine(): SolarEngineState {
     return ctxRef.current;
   }, []);
 
-  const initGraph = useCallback(() => {
+  // Set up or update the routing of the local mic through the Web Audio graph
+  const updateMicRouting = useCallback((currentStage: SolarStage) => {
+    if (!rawMicTrackRef.current) return;
     const ctx = getCtx();
-    if (!mainGainNodeRef.current) {
-      const mainGain = ctx.createGain();
-      mainGain.gain.setValueAtTime(1.0, ctx.currentTime);
-      mainGain.connect(ctx.destination);
-      mainGainNodeRef.current = mainGain;
+
+    // Initialize the destination and routing nodes if they don't exist
+    if (!destinationNodeRef.current) {
+      destinationNodeRef.current = ctx.createMediaStreamDestination();
+      processedTrackRef.current = destinationNodeRef.current.stream.getAudioTracks()[0];
     }
-    return { ctx, mainGain: mainGainNodeRef.current };
-  }, [getCtx]);
-
-  // Re-route the remote participant's source node depending on the active stage.
-  // This ensures that we hear them normally in 1 and 3, filtered in 4, and absolute silence in 2.
-  const routeRemoteStream = useCallback((currentStage: SolarStage) => {
-    const { ctx, mainGain } = initGraph();
-
-    // Clean up old connections first
-    if (remoteSourceNodeRef.current) {
-      try {
-        remoteSourceNodeRef.current.disconnect();
-      } catch {}
+    if (!bypassGainNodeRef.current) {
+      bypassGainNodeRef.current = ctx.createGain();
+      bypassGainNodeRef.current.connect(destinationNodeRef.current);
     }
-
-    if (!agoraTrackRef.current) return;
-
-    // Create the source node if it doesn't exist
-    if (!remoteSourceNodeRef.current) {
-      const stream = new MediaStream([agoraTrackRef.current]);
-      remoteSourceNodeRef.current = ctx.createMediaStreamSource(stream);
+    if (!hpfNodeRef.current) {
+      hpfNodeRef.current = ctx.createBiquadFilter();
+      hpfNodeRef.current.type = "highpass";
+      hpfNodeRef.current.frequency.setValueAtTime(5000, ctx.currentTime);
+    }
+    if (!hpfGainNodeRef.current) {
+      hpfGainNodeRef.current = ctx.createGain();
+      hpfNodeRef.current.connect(hpfGainNodeRef.current);
+      hpfGainNodeRef.current.connect(destinationNodeRef.current);
+    }
+    if (!micSourceNodeRef.current) {
+      const stream = new MediaStream([rawMicTrackRef.current]);
+      micSourceNodeRef.current = ctx.createMediaStreamSource(stream);
+      micSourceNodeRef.current.connect(bypassGainNodeRef.current);
+      micSourceNodeRef.current.connect(hpfNodeRef.current);
     }
 
-    const source = remoteSourceNodeRef.current;
+    const bypassGain = bypassGainNodeRef.current;
+    const hpfGain = hpfGainNodeRef.current;
+    const hpf = hpfNodeRef.current;
 
+    // Apply stage routing to the local mic stream
     switch (currentStage) {
       case "dawn":
       case "dusk":
-        // Route unfiltered
-        mainGain.gain.setValueAtTime(1.0, ctx.currentTime);
-        source.connect(mainGain);
+        // Stage 1 & 3: Normal bypass (unfiltered voice)
+        bypassGain.gain.setValueAtTime(1.0, ctx.currentTime);
+        hpfGain.gain.setValueAtTime(0.0, ctx.currentTime);
         break;
 
       case "noon":
-        // Complete silence (mute main output)
-        mainGain.gain.setValueAtTime(0.0, ctx.currentTime);
+        // Stage 2: Absolute silence (mute both bypass and filter routes)
+        bypassGain.gain.setValueAtTime(0.0, ctx.currentTime);
+        hpfGain.gain.setValueAtTime(0.0, ctx.currentTime);
         break;
 
       case "sunset": {
-        // Route through a strict 5 kHz High-Pass Filter
-        mainGain.gain.setValueAtTime(1.0, ctx.currentTime);
+        // Stage 4: Route exclusively through the High-Pass Filter
+        bypassGain.gain.setValueAtTime(0.0, ctx.currentTime);
+        hpfGain.gain.setValueAtTime(1.0, ctx.currentTime);
 
-        const hpf = ctx.createBiquadFilter();
-        hpf.type = "highpass";
-        hpf.frequency.setValueAtTime(5000, ctx.currentTime);
-
-        // Modulate brightness by ramping Q factor over time
+        // Modulate Q (brightness) dynamically over time
         const now = ctx.currentTime;
         hpf.Q.setValueAtTime(0.707, now);
         hpf.Q.linearRampToValueAtTime(8.0, now + 4.0);
         hpf.Q.linearRampToValueAtTime(0.707, now + 8.0);
-
-        source.connect(hpf);
-        hpf.connect(mainGain);
-
-        // Store filter node in activeGenerators so it is cleaned up on stage transition
-        activeGeneratorsRef.current.push(hpf);
         break;
       }
     }
-  }, [initGraph]);
+  }, [getCtx]);
 
-  // ── Stage generators ──────────────────────────────────────────────────────
+  // ── Stage tone generators (played to local speakers) ──────────────────────
 
   const runDawn = useCallback(() => {
-    const { ctx } = initGraph();
+    const ctx = getCtx();
     clearGenerators();
-    routeRemoteStream("dawn");
+    updateMicRouting("dawn");
 
     const osc = ctx.createOscillator();
     osc.type = "sine";
-    osc.frequency.setValueAtTime(100, ctx.currentTime); // sub-bass 100 Hz
+    osc.frequency.setValueAtTime(100, ctx.currentTime); // 100 Hz sub-bass
 
     const gain = ctx.createGain();
     gain.gain.setValueAtTime(DB_NEGATIVE_40_LINEAR, ctx.currentTime); // -40 dBFS
@@ -167,28 +163,27 @@ export function useSolarEngine(): SolarEngineState {
     gain.connect(ctx.destination);
     osc.start();
 
-    activeGeneratorsRef.current.push(osc, gain);
-  }, [initGraph, clearGenerators, routeRemoteStream]);
+    generatorNodesRef.current.push(osc, gain);
+  }, [getCtx, clearGenerators, updateMicRouting]);
 
   const runNoon = useCallback(() => {
     clearGenerators();
-    routeRemoteStream("noon");
+    updateMicRouting("noon");
     ctxRef.current?.suspend();
-  }, [clearGenerators, routeRemoteStream]);
+  }, [updateMicRouting]);
 
   const runDusk = useCallback(() => {
-    const { ctx } = initGraph();
+    const ctx = getCtx();
     clearGenerators();
-    routeRemoteStream("dusk");
+    updateMicRouting("dusk");
 
     const osc = ctx.createOscillator();
     osc.type = "sine";
-    osc.frequency.setValueAtTime(150, ctx.currentTime); // 150 Hz midpoint pulse
+    osc.frequency.setValueAtTime(150, ctx.currentTime); // 150 Hz midpoint
 
     const gain = ctx.createGain();
     const now = ctx.currentTime;
     gain.gain.setValueAtTime(0, now);
-    // Linear rise to -6 dBFS peak at 1.5 seconds, then exponential decay by 3 seconds
     gain.gain.linearRampToValueAtTime(Math.pow(10, -6 / 20), now + 1.5);
     gain.gain.exponentialRampToValueAtTime(0.0001, now + 3.0);
 
@@ -198,13 +193,13 @@ export function useSolarEngine(): SolarEngineState {
     gain.connect(ctx.destination);
     osc.start(now);
 
-    activeGeneratorsRef.current.push(osc, gain);
-  }, [initGraph, clearGenerators, routeRemoteStream]);
+    generatorNodesRef.current.push(osc, gain);
+  }, [getCtx, clearGenerators, updateMicRouting]);
 
   const runSunset = useCallback(() => {
     clearGenerators();
-    routeRemoteStream("sunset");
-  }, [clearGenerators, routeRemoteStream]);
+    updateMicRouting("sunset");
+  }, [updateMicRouting]);
 
   // ── State machine ──────────────────────────────────────────────────────────
 
@@ -253,18 +248,29 @@ export function useSolarEngine(): SolarEngineState {
     clearTimer();
     clearGenerators();
 
-    if (remoteSourceNodeRef.current) {
-      try {
-        remoteSourceNodeRef.current.disconnect();
-      } catch {}
-      remoteSourceNodeRef.current = null;
+    if (micSourceNodeRef.current) {
+      try { micSourceNodeRef.current.disconnect(); } catch {}
+      micSourceNodeRef.current = null;
     }
-    if (mainGainNodeRef.current) {
-      try {
-        mainGainNodeRef.current.disconnect();
-      } catch {}
-      mainGainNodeRef.current = null;
+    if (bypassGainNodeRef.current) {
+      try { bypassGainNodeRef.current.disconnect(); } catch {}
+      bypassGainNodeRef.current = null;
     }
+    if (hpfNodeRef.current) {
+      try { hpfNodeRef.current.disconnect(); } catch {}
+      hpfNodeRef.current = null;
+    }
+    if (hpfGainNodeRef.current) {
+      try { hpfGainNodeRef.current.disconnect(); } catch {}
+      hpfGainNodeRef.current = null;
+    }
+    if (destinationNodeRef.current) {
+      try { destinationNodeRef.current.disconnect(); } catch {}
+      destinationNodeRef.current = null;
+    }
+    processedTrackRef.current = null;
+    rawMicTrackRef.current = null;
+
     if (ctxRef.current && ctxRef.current.state !== "closed") {
       ctxRef.current.close();
       ctxRef.current = null;
@@ -286,18 +292,17 @@ export function useSolarEngine(): SolarEngineState {
     });
   }, [clearTimer, clearGenerators, activateStage]);
 
-  const attachAgoraTrack = useCallback((track: MediaStreamTrack | null) => {
-    agoraTrackRef.current = track;
+  const processMicTrack = useCallback((track: MediaStreamTrack | null): MediaStreamTrack | null => {
+    rawMicTrackRef.current = track;
     if (track === null) {
-      if (remoteSourceNodeRef.current) {
-        try { remoteSourceNodeRef.current.disconnect(); } catch {}
-        remoteSourceNodeRef.current = null;
-      }
-    } else if (runningRef.current) {
-      // Re-trigger the active stage routing to hook up the newly attached track
-      routeRemoteStream(stage);
+      stop();
+      return null;
     }
-  }, [stage, routeRemoteStream]);
+
+    // Set up the routing nodes
+    updateMicRouting(stage);
+    return processedTrackRef.current;
+  }, [stage, updateMicRouting, stop]);
 
   useEffect(() => {
     return () => {
@@ -311,6 +316,6 @@ export function useSolarEngine(): SolarEngineState {
     toggleNightMode,
     start,
     stop,
-    attachAgoraTrack,
+    processMicTrack,
   };
 }

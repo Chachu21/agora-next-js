@@ -35,8 +35,10 @@ export default function SolarSessionCall({
   city = "Tokyo",
   channel: defaultChannel = "solar-session",
 }: Props) {
-  const agora = useAgoraCall();
   const solar = useSolarEngine();
+  const agora = useAgoraCall({
+    processAudioTrack: solar.processMicTrack,
+  });
 
   const [channel, setChannel] = useState(defaultChannel);
   const [langs] = useState(() => parseLangPair(languagePair));
@@ -53,15 +55,6 @@ export default function SolarSessionCall({
       solar.start();
     }
   }, [agora.status, solar]);
-
-  // Dynamically feed the remote track into the solar engine as users join/leave
-  useEffect(() => {
-    if (agora.status === "connected") {
-      solar.attachAgoraTrack(agora.remoteMediaTrack);
-    } else {
-      solar.attachAgoraTrack(null);
-    }
-  }, [agora.status, agora.remoteMediaTrack, solar]);
 
   const handleJoin = useCallback(async () => {
     if (!channel.trim()) return;

@@ -1,14 +1,12 @@
 /**
  * useAgoraCall.ts — Real-time voice call hook
  *
- * Echo & Noise Prevention Highlights:
- * 1. Enables browser-native Acoustic Echo Cancellation (AEC),
- *    Automatic Noise Suppression (ANS), and Automatic Gain Control (AGC)
- *    on the microphone track to guarantee zero howling/feedback.
- * 2. Exposes the incoming remote user's MediaStreamTrack as `remoteMediaTrack`
- *    so it can be piped through the Web Audio API engine.
- * 3. Does not call `play()` on the remote audio track directly; instead,
- *    delegates playing to the Web Audio engine to avoid raw duplicate playback.
+ * Configurable Web Audio API integration:
+ * - Can accept a `processAudioTrack` callback to filter the local microphone stream
+ *   before it is published to Agora.
+ * - Standard native browser audio player used for remote users to guarantee
+ *   universal mobile device/tablet compatibility (fixes Safari/Chrome autoplay blocks).
+ * - Implements strict echo cancellation and noise suppression.
  */
 
 "use client";
@@ -17,6 +15,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   IAgoraRTCClient,
   IMicrophoneAudioTrack,
+  ILocalAudioTrack,
   IAgoraRTC,
   IAgoraRTCRemoteUser,
 } from "agora-rtc-sdk-ng";
@@ -45,10 +44,14 @@ export interface AgoraCallState {
   leave: () => Promise<void>;
   toggleMute: () => void;
   localMediaTrack: MediaStreamTrack | null;
-  remoteMediaTrack: MediaStreamTrack | null; // Exposed for Web Audio routing
 }
 
-export function useAgoraCall(): AgoraCallState {
+export interface AgoraCallConfig {
+  /** Optional callback to route the local mic track through the Web Audio graph before publishing */
+  processAudioTrack?: (track: MediaStreamTrack | null) => MediaStreamTrack | null;
+}
+
+export function useAgoraCall(config?: AgoraCallConfig): AgoraCallState {
   const [status, setStatus]       = useState<CallStatus>("idle");
   const [errorMsg, setErrorMsg]   = useState<string | null>(null);
   const [isMuted, setIsMuted]     = useState(false);
@@ -56,12 +59,12 @@ export function useAgoraCall(): AgoraCallState {
   const [localVolume, setLocalVolume] = useState(0);
   const [remoteParticipants, setRemoteParticipants] = useState<RemoteParticipant[]>([]);
   const [localMediaTrack, setLocalMediaTrack] = useState<MediaStreamTrack | null>(null);
-  const [remoteMediaTrack, setRemoteMediaTrack] = useState<MediaStreamTrack | null>(null);
 
-  const clientRef   = useRef<IAgoraRTCClient | null>(null);
-  const micRef      = useRef<IMicrophoneAudioTrack | null>(null);
-  const sdkRef      = useRef<IAgoraRTC | null>(null);
-  const volTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const clientRef      = useRef<IAgoraRTCClient | null>(null);
+  const micRef         = useRef<IMicrophoneAudioTrack | null>(null);
+  const customTrackRef = useRef<ILocalAudioTrack | null>(null);
+  const sdkRef         = useRef<IAgoraRTC | null>(null);
+  const volTimerRef    = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const getSdk = useCallback(async (): Promise<IAgoraRTC> => {
     if (!sdkRef.current) {
@@ -117,7 +120,6 @@ export function useAgoraCall(): AgoraCallState {
 
       client.on("user-left", (user: IAgoraRTCRemoteUser) => {
         remoteMap.delete(user.uid);
-        setRemoteMediaTrack(null);
         syncRemotes();
       });
 
@@ -126,9 +128,8 @@ export function useAgoraCall(): AgoraCallState {
         async (user: IAgoraRTCRemoteUser, mediaType: "audio" | "video") => {
           await client.subscribe(user, mediaType);
           if (mediaType === "audio" && user.audioTrack) {
-            // Expose the track for Web Audio API filtering (Sunset stage) instead of calling play() directly.
-            // This prevents echo/feedback of raw unfiltered audio playing simultaneously.
-            setRemoteMediaTrack(user.audioTrack.getMediaStreamTrack());
+            // Natively play remote tracks — Agora handles autoplay compatibility on all devices
+            user.audioTrack.play();
             remoteMap.set(user.uid, { uid: user.uid, isSpeaking: true });
             syncRemotes();
           }
@@ -136,7 +137,6 @@ export function useAgoraCall(): AgoraCallState {
       );
 
       client.on("user-unpublished", (user: IAgoraRTCRemoteUser) => {
-        setRemoteMediaTrack(null);
         const p = remoteMap.get(user.uid);
         if (p) { remoteMap.set(user.uid, { ...p, isSpeaking: false }); syncRemotes(); }
       });
@@ -146,16 +146,32 @@ export function useAgoraCall(): AgoraCallState {
 
       const micTrack = await AgoraRTC.createMicrophoneAudioTrack({
         encoderConfig: "music_standard",
-        // Enable WebRTC built-in acoustic echo cancellation and noise suppression
         AEC: true,
         ANS: true,
         AGC: true,
       });
       micRef.current = micTrack;
-      await client.publish([micTrack]);
+
+      const rawTrack = micTrack.getMediaStreamTrack();
+      setLocalMediaTrack(rawTrack);
+
+      let trackToPublish: ILocalAudioTrack = micTrack;
+
+      // Route the local microphone through the Web Audio engine if processor is configured
+      if (config?.processAudioTrack) {
+        const processed = config.processAudioTrack(rawTrack);
+        if (processed) {
+          const customTrack = AgoraRTC.createCustomAudioTrack({
+            mediaStreamTrack: processed,
+          });
+          customTrackRef.current = customTrack;
+          trackToPublish = customTrack;
+        }
+      }
+
+      await client.publish([trackToPublish]);
 
       setLocalUid(uid);
-      setLocalMediaTrack(micTrack.getMediaStreamTrack());
       setStatus("connected");
       startVolumePolling();
     } catch (err: unknown) {
@@ -164,20 +180,26 @@ export function useAgoraCall(): AgoraCallState {
       setErrorMsg(msg);
       setStatus("error");
     }
-  }, [status, getSdk, startVolumePolling]);
+  }, [status, getSdk, startVolumePolling, config]);
 
   // ── leave ─────────────────────────────────────────────────────────────────
   const leave = useCallback(async () => {
     stopVolumePolling();
     try {
-      micRef.current?.stop();
-      micRef.current?.close();
-      micRef.current = null;
+      if (customTrackRef.current) {
+        customTrackRef.current.stop();
+        customTrackRef.current.close();
+        customTrackRef.current = null;
+      }
+      if (micRef.current) {
+        micRef.current.stop();
+        micRef.current.close();
+        micRef.current = null;
+      }
       await clientRef.current?.leave();
       clientRef.current = null;
     } catch { /* no-op */ }
     setLocalMediaTrack(null);
-    setRemoteMediaTrack(null);
     setRemoteParticipants([]);
     setLocalUid(null);
     setIsMuted(false);
@@ -186,17 +208,25 @@ export function useAgoraCall(): AgoraCallState {
   }, [stopVolumePolling]);
 
   // ── toggleMute ────────────────────────────────────────────────────────────
-  const toggleMute = useCallback(() => {
-    const track = micRef.current;
-    if (!track) return;
+  const toggleMute = useCallback(async () => {
     const next = !isMuted;
-    track.setVolume(next ? 0 : 100);
-    setIsMuted(next);
+    try {
+      if (customTrackRef.current) {
+        await customTrackRef.current.setEnabled(!next);
+      } else if (micRef.current) {
+        await micRef.current.setEnabled(!next);
+      }
+      setIsMuted(next);
+    } catch (err) {
+      console.error("[AgoraCall] mute failed:", err);
+    }
   }, [isMuted]);
 
   useEffect(() => {
     return () => {
       stopVolumePolling();
+      customTrackRef.current?.stop();
+      customTrackRef.current?.close();
       micRef.current?.stop();
       micRef.current?.close();
       clientRef.current?.leave().catch(() => {});
@@ -205,6 +235,6 @@ export function useAgoraCall(): AgoraCallState {
 
   return {
     status, errorMsg, isMuted, localUid, localVolume,
-    remoteParticipants, join, leave, toggleMute, localMediaTrack, remoteMediaTrack,
+    remoteParticipants, join, leave, toggleMute, localMediaTrack,
   };
 }
