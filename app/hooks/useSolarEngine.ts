@@ -3,18 +3,23 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 // ── Call timeline ─────────────────────────────────────────────────────────────
-// Total call = 29 s split across 4 stages.
-// The MASTER GAIN on the outgoing mic follows this arc regardless of voice level:
-//   Dawn  : 0.05 → 0.50  (slow start — even if user speaks loud)
-//   Noon  : 0.00          (absolute silence)
-//   Dusk  : 0.00 → 1.00 → 0.50  (breathe peak)
-//   Sunset: 0.50 → 0.001 (slow fade to silence)
+// Total call = 300 s (5 minutes) split across 4 stages:
+//   Dawn  : 0s to 90s   (1.5 min)
+//   Noon  : 90s to 150s  (1.0 min)
+//   Dusk  : 150s to 240s (1.5 min)
+//   Sunset: 240s to 300s (1.0 min)
+//
+// The MASTER GAIN follows this exact curve:
+//   Dawn  : starts slow at 0.05, ramps up linearly to 0.8
+//   Noon  : absolute silence (0.0)
+//   Dusk  : ramps up from 0 to 1.0 (peak at 195s), then down to 0.5 (at 240s)
+//   Sunset: ramps down from 0.5 to 0.0 (silent at 300s)
 
 const STAGE_DURATIONS_MS: Record<SolarStage, number> = {
-  dawn:   8_000,
-  noon:   6_000,
-  dusk:   5_000,
-  sunset: 10_000,
+  dawn:   90_000,
+  noon:   60_000,
+  dusk:   90_000,
+  sunset: 60_000,
 };
 
 const DB_NEGATIVE_40_LINEAR = Math.pow(10, -40 / 20); // ≈ 0.01
@@ -23,10 +28,9 @@ export type SolarStage = "dawn" | "noon" | "dusk" | "sunset";
 export interface SolarEngineState {
   stage: SolarStage;
   nightMode: boolean;
-  /** Elapsed seconds since start (for progress bar) */
   elapsed: number;
-  /** Total call duration in seconds */
   totalDuration: number;
+  systemGainDb: number; // Current system envelope level in dB
   toggleNightMode: () => void;
   start: () => void;
   stop: () => void;
@@ -37,8 +41,9 @@ export function useSolarEngine(): SolarEngineState {
   const [stage, setStage] = useState<SolarStage>("dawn");
   const [nightMode, setNightMode] = useState(false);
   const [elapsed, setElapsed] = useState(0);
+  const [systemGainDb, setSystemGainDb] = useState(-26); // Start at -26dB (0.05 gain)
 
-  const TOTAL_DURATION_S = Object.values(STAGE_DURATIONS_MS).reduce((a, b) => a + b, 0) / 1000;
+  const TOTAL_DURATION_S = 300; // 5 minutes
 
   const ctxRef = useRef<AudioContext | null>(null);
   const runningRef = useRef(false);
@@ -47,6 +52,7 @@ export function useSolarEngine(): SolarEngineState {
   const generatorNodesRef = useRef<AudioNode[]>([]);
   const stageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const elapsedTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const gainUpdateTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const rawMicTrackRef = useRef<MediaStreamTrack | null>(null);
   const micSourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
@@ -105,28 +111,77 @@ export function useSolarEngine(): SolarEngineState {
     }
   }, [getCtx]);
 
+  // ── Envelope & Audio Calculation ──────────────────────────────────────────
+
+  const updateSystemEnvelopeGains = useCallback(() => {
+    if (!runningRef.current) return;
+    const elapsedSeconds = (Date.now() - startTimeRef.current) / 1000;
+    setElapsed(Math.min(Math.floor(elapsedSeconds), TOTAL_DURATION_S));
+
+    let currentGain = 0;
+
+    if (elapsedSeconds < 90) {
+      // Stage 1 (Dawn): 0s to 90s -> 0.05 to 0.8
+      const ratio = elapsedSeconds / 90;
+      currentGain = 0.05 + 0.75 * ratio;
+    } else if (elapsedSeconds < 150) {
+      // Stage 2 (Noon): 90s to 150s -> 0.0 (Silence)
+      currentGain = 0;
+    } else if (elapsedSeconds < 240) {
+      // Stage 3 (Dusk): 150s to 240s -> Ramps up to 1.0 (at 195s), then down to 0.5 (at 240s)
+      const stageElapsed = elapsedSeconds - 150;
+      if (stageElapsed < 45) {
+        // Ramp up 0.0 -> 1.0
+        currentGain = stageElapsed / 45;
+      } else {
+        // Ramp down 1.0 -> 0.5
+        currentGain = 1.0 - 0.5 * ((stageElapsed - 45) / 45);
+      }
+    } else if (elapsedSeconds <= TOTAL_DURATION_S) {
+      // Stage 4 (Sunset): 240s to 300s -> 0.5 down to 0.0
+      const stageElapsed = elapsedSeconds - 240;
+      currentGain = 0.5 * (1 - stageElapsed / 60);
+    } else {
+      currentGain = 0;
+    }
+
+    // Apply gains directly to bypass or HPF path
+    if (bypassGainNodeRef.current && hpfGainNodeRef.current) {
+      const isSunset = elapsedSeconds >= 240;
+      const ctx = getCtx();
+      
+      if (isSunset) {
+        // Sunset uses High-pass path
+        bypassGainNodeRef.current.gain.setValueAtTime(0, ctx.currentTime);
+        hpfGainNodeRef.current.gain.setValueAtTime(currentGain, ctx.currentTime);
+      } else {
+        // Other stages use standard bypass path
+        bypassGainNodeRef.current.gain.setValueAtTime(currentGain, ctx.currentTime);
+        hpfGainNodeRef.current.gain.setValueAtTime(0, ctx.currentTime);
+      }
+    }
+
+    // Convert linear gain to Decibels for the indicator
+    if (currentGain <= 0.0001) {
+      setSystemGainDb(-100);
+    } else {
+      setSystemGainDb(Math.round(20 * Math.log10(currentGain)));
+    }
+  }, [getCtx]);
+
   // ── Stage runners ────────────────────────────────────────────────────────
 
   const runDawn = useCallback(() => {
     const ctx = getCtx();
     clearGenerators();
     initGraph();
-    if (!bypassGainNodeRef.current || !hpfGainNodeRef.current) return;
-
-    const now = ctx.currentTime;
-    const dur = STAGE_DURATIONS_MS.dawn / 1000;
-
-    // Master gain: 0.05 → 0.50 (slow ramp-up: even loud voice starts quiet)
-    bypassGainNodeRef.current.gain.setValueAtTime(0.05, now);
-    bypassGainNodeRef.current.gain.linearRampToValueAtTime(0.5, now + dur);
-    hpfGainNodeRef.current.gain.setValueAtTime(0, now);
 
     // Sub-bass ambient tone at -40 dBFS (does not affect outgoing mic)
     const osc = ctx.createOscillator();
     osc.type = "sine";
-    osc.frequency.setValueAtTime(100, now);
+    osc.frequency.setValueAtTime(100, ctx.currentTime);
     const oscGain = ctx.createGain();
-    oscGain.gain.setValueAtTime(DB_NEGATIVE_40_LINEAR, now);
+    oscGain.gain.setValueAtTime(DB_NEGATIVE_40_LINEAR, ctx.currentTime);
     osc.connect(oscGain);
     oscGain.connect(ctx.destination);
     osc.start();
@@ -136,14 +191,6 @@ export function useSolarEngine(): SolarEngineState {
   const runNoon = useCallback(() => {
     const ctx = getCtx();
     clearGenerators();
-    // Absolute silence: zero all gains immediately
-    if (bypassGainNodeRef.current) {
-      bypassGainNodeRef.current.gain.cancelScheduledValues(ctx.currentTime);
-      bypassGainNodeRef.current.gain.setValueAtTime(0, ctx.currentTime);
-    }
-    if (hpfGainNodeRef.current) {
-      hpfGainNodeRef.current.gain.setValueAtTime(0, ctx.currentTime);
-    }
     ctx.suspend();
   }, [getCtx, clearGenerators]);
 
@@ -151,29 +198,19 @@ export function useSolarEngine(): SolarEngineState {
     const ctx = getCtx();
     clearGenerators();
     initGraph();
-    if (!bypassGainNodeRef.current || !hpfGainNodeRef.current) return;
 
-    const now = ctx.currentTime;
-
-    // Master gain breathe arc: 0 → 1.0 peak → 0.5
-    bypassGainNodeRef.current.gain.cancelScheduledValues(now);
-    bypassGainNodeRef.current.gain.setValueAtTime(0, now);
-    bypassGainNodeRef.current.gain.linearRampToValueAtTime(1.0, now + 1.5);
-    bypassGainNodeRef.current.gain.linearRampToValueAtTime(0.5, now + 3.0);
-    hpfGainNodeRef.current.gain.setValueAtTime(0, now);
-
-    // One-shot 150 Hz pulse
+    // One-shot 150 Hz pulse (Dusk midpoint sound)
     const osc = ctx.createOscillator();
     osc.type = "sine";
-    osc.frequency.setValueAtTime(150, now);
+    osc.frequency.setValueAtTime(150, ctx.currentTime);
     const oscGain = ctx.createGain();
-    oscGain.gain.setValueAtTime(0, now);
-    oscGain.gain.linearRampToValueAtTime(Math.pow(10, -6 / 20), now + 1.5);
-    oscGain.gain.exponentialRampToValueAtTime(0.0001, now + 3.0);
-    osc.stop(now + 3.05);
+    oscGain.gain.setValueAtTime(0, ctx.currentTime);
+    oscGain.gain.linearRampToValueAtTime(Math.pow(10, -6 / 20), ctx.currentTime + 1.5);
+    oscGain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 3.0);
+    osc.stop(ctx.currentTime + 3.05);
     osc.connect(oscGain);
     oscGain.connect(ctx.destination);
-    osc.start(now);
+    osc.start(ctx.currentTime);
     generatorNodesRef.current.push(osc, oscGain);
   }, [getCtx, clearGenerators, initGraph]);
 
@@ -181,25 +218,12 @@ export function useSolarEngine(): SolarEngineState {
     const ctx = getCtx();
     clearGenerators();
     initGraph();
-    if (!bypassGainNodeRef.current || !hpfGainNodeRef.current) return;
-
-    const now = ctx.currentTime;
-    const dur = STAGE_DURATIONS_MS.sunset / 1000;
-
-    // Route through HPF only
-    bypassGainNodeRef.current.gain.cancelScheduledValues(now);
-    bypassGainNodeRef.current.gain.setValueAtTime(0, now);
-
-    // HPF gain: 0.5 → fade to near-silence (slow beautiful fade-out)
-    hpfGainNodeRef.current.gain.cancelScheduledValues(now);
-    hpfGainNodeRef.current.gain.setValueAtTime(0.5, now);
-    hpfGainNodeRef.current.gain.exponentialRampToValueAtTime(0.001, now + dur);
 
     // Brightness modulation via Q
     if (hpfNodeRef.current) {
-      hpfNodeRef.current.Q.setValueAtTime(0.707, now);
-      hpfNodeRef.current.Q.linearRampToValueAtTime(8.0, now + 4.0);
-      hpfNodeRef.current.Q.linearRampToValueAtTime(0.707, now + 8.0);
+      hpfNodeRef.current.Q.setValueAtTime(0.707, ctx.currentTime);
+      hpfNodeRef.current.Q.linearRampToValueAtTime(8.0, ctx.currentTime + 4.0);
+      hpfNodeRef.current.Q.linearRampToValueAtTime(0.707, ctx.currentTime + 8.0);
     }
   }, [getCtx, clearGenerators, initGraph]);
 
@@ -231,10 +255,11 @@ export function useSolarEngine(): SolarEngineState {
     return () => { clearTimer(); };
   }, [stage, activateStage, advanceStage, clearTimer]);
 
-  // Elapsed timer for progress bar
   useEffect(() => {
-    if (elapsedTimerRef.current) clearInterval(elapsedTimerRef.current);
-    return () => { if (elapsedTimerRef.current) clearInterval(elapsedTimerRef.current); };
+    return () => {
+      if (elapsedTimerRef.current) clearInterval(elapsedTimerRef.current);
+      if (gainUpdateTimerRef.current) clearInterval(gainUpdateTimerRef.current);
+    };
   }, []);
 
   // ── Public API ────────────────────────────────────────────────────────────
@@ -243,15 +268,17 @@ export function useSolarEngine(): SolarEngineState {
     startTimeRef.current = Date.now();
     setStage("dawn");
     setElapsed(0);
-    elapsedTimerRef.current = setInterval(() => {
-      setElapsed(Math.floor((Date.now() - startTimeRef.current) / 1000));
-    }, 1000);
-  }, []);
+    setSystemGainDb(-26);
+
+    // Update time counter and gains dynamically every 100ms
+    gainUpdateTimerRef.current = setInterval(updateSystemEnvelopeGains, 100);
+  }, [updateSystemEnvelopeGains]);
 
   const stop = useCallback(() => {
     runningRef.current = false;
     clearTimer();
     clearGenerators();
+    if (gainUpdateTimerRef.current) { clearInterval(gainUpdateTimerRef.current); gainUpdateTimerRef.current = null; }
     if (elapsedTimerRef.current) { clearInterval(elapsedTimerRef.current); elapsedTimerRef.current = null; }
     if (micSourceNodeRef.current) { try { micSourceNodeRef.current.disconnect(); } catch {} micSourceNodeRef.current = null; }
     if (bypassGainNodeRef.current) { try { bypassGainNodeRef.current.disconnect(); } catch {} bypassGainNodeRef.current = null; }
@@ -262,6 +289,7 @@ export function useSolarEngine(): SolarEngineState {
     rawMicTrackRef.current = null;
     if (ctxRef.current && ctxRef.current.state !== "closed") { ctxRef.current.close(); ctxRef.current = null; }
     setElapsed(0);
+    setSystemGainDb(-100);
   }, [clearTimer, clearGenerators]);
 
   const toggleNightMode = useCallback(() => {
@@ -269,7 +297,10 @@ export function useSolarEngine(): SolarEngineState {
       if (!prev) {
         clearTimer();
         clearGenerators();
+        // Reset call start time on Night Switch
+        startTimeRef.current = Date.now();
         setStage("dawn");
+        setElapsed(0);
         setTimeout(() => { if (runningRef.current) activateStage("dawn"); }, 50);
       }
       return !prev;
@@ -285,5 +316,5 @@ export function useSolarEngine(): SolarEngineState {
 
   useEffect(() => { return () => { stop(); }; }, [stop]);
 
-  return { stage, nightMode, elapsed, totalDuration: TOTAL_DURATION_S, toggleNightMode, start, stop, processMicTrack };
+  return { stage, nightMode, elapsed, totalDuration: TOTAL_DURATION_S, systemGainDb, toggleNightMode, start, stop, processMicTrack };
 }

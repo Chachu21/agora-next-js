@@ -111,6 +111,25 @@ export default function SolarSessionCall({
     await agora.leave();
   }, [solar, agora]);
 
+  const [showSpeakerToggle, setShowSpeakerToggle] = useState(false);
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const mq = window.matchMedia("(max-width: 768px)");
+      setShowSpeakerToggle(mq.matches);
+      const handler = (e: MediaQueryListEvent) => setShowSpeakerToggle(e.matches);
+      mq.addEventListener("change", handler);
+      return () => mq.removeEventListener("change", handler);
+    }
+  }, []);
+
+  // Auto-leave when call duration reaches 5 minutes (300 seconds)
+  useEffect(() => {
+    if (agora.status === "connected" && solar.elapsed >= solar.totalDuration) {
+      handleLeave();
+    }
+  }, [agora.status, solar.elapsed, solar.totalDuration, handleLeave]);
+
   // Night mode body override
   useEffect(() => {
     document.documentElement.style.background = solar.nightMode ? "#000" : "";
@@ -293,14 +312,20 @@ export default function SolarSessionCall({
         </div>
 
         {/* Call progress bar */}
-        <div className="flex flex-col gap-1">
-          <div className="flex justify-between text-[10px] font-mono text-white/30">
+        <div className="flex flex-col gap-2">
+          <div className="flex justify-between items-center text-[10px] font-mono text-white/30">
             <span>{formatTime(solar.elapsed)}</span>
+            <div className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-white/5 border border-white/10 text-white/60 font-semibold tracking-wider text-[9px] uppercase">
+              <span>🎚️ Gain Envelope:</span>
+              <span className={solar.systemGainDb === -100 ? "text-red-400 font-bold animate-pulse" : "text-orange-400 font-mono font-bold"}>
+                {solar.systemGainDb === -100 ? "MUTED" : `${solar.systemGainDb} dB`}
+              </span>
+            </div>
             <span>{formatTime(solar.totalDuration)}</span>
           </div>
-          <div className="w-full h-1 rounded-full bg-white/8 overflow-hidden">
+          <div className="w-full h-1.5 rounded-full bg-white/8 overflow-hidden">
             <div
-              className="h-full rounded-full transition-all duration-1000"
+              className="h-full rounded-full transition-all duration-300"
               style={{
                 width: `${Math.min((solar.elapsed / solar.totalDuration) * 100, 100)}%`,
                 background: `linear-gradient(90deg, ${stage.color}80, ${stage.color})`,
@@ -328,15 +353,17 @@ export default function SolarSessionCall({
           <Btn id="night-btn" onClick={solar.toggleNightMode} variant="ghost" title="Night Switch">
             <MoonIcon />
           </Btn>
-          {/* Speaker / Earpiece toggle — shown on all devices */}
-          <Btn
-            id="speaker-btn"
-            onClick={agora.toggleSpeaker}
-            variant={agora.speakerMode ? "default" : "ghost"}
-            title={agora.speakerMode ? "Switch to Earpiece" : "Switch to Speaker"}
-          >
-            {agora.speakerMode ? <SpeakerIcon /> : <EarpieceIcon />}
-          </Btn>
+          {/* Speaker / Earpiece toggle — only visible on phone/tablet devices */}
+          {showSpeakerToggle && (
+            <Btn
+              id="speaker-btn"
+              onClick={agora.toggleSpeaker}
+              variant={agora.speakerMode ? "default" : "ghost"}
+              title={agora.speakerMode ? "Switch to Earpiece" : "Switch to Speaker"}
+            >
+              {agora.speakerMode ? <SpeakerIcon /> : <EarpieceIcon />}
+            </Btn>
+          )}
         </div>
 
         <p className="text-center text-white/15 text-xs">Solar Session · Procedural Audio Engine</p>
