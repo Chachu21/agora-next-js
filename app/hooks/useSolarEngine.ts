@@ -3,17 +3,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 // ── Call timeline ─────────────────────────────────────────────────────────────
-// Total call = 300 s (5 minutes) — smooth sine‑wave envelope:
+// Total call = 300 s (5 minutes) — pure sine‑wave envelope (symmetrical):
 //
-//   0:00 – 2:30  (0–150 s)   sin‑ramp   0 % → 100 %
-//   2:30 – 3:30  (150–210 s) plateau     100 %
-//   3:30 – 5:00  (210–300 s) cos‑ramp   100 % → 0 %
+//   0:00 – 2:30  (0–150 s)   sin 0 → π/2   0 % → 100 %   ramp‑up
+//   2:30 – 5:00  (150–300 s) sin π/2 → π   100 % → 0 %   ramp‑down
 //
 // Stage boundaries (purely cosmetic / ambient cues):
-//   Dawn  : 0s – 150s  (ramp‑up phase)
-//   Noon  : 150s – 210s (peak plateau)
-//   Dusk  : 210s – 270s (first half of ramp‑down)
-//   Sunset: 270s – 300s (final fade to silence)
+//   Dawn  : 0s – 150s  (ramp‑up)
+//   Noon  : 150s – 210s (near peak)
+//   Dusk  : 210s – 270s (ramp‑down)
+//   Sunset: 270s – 300s (final fade)
 
 const STAGE_DURATIONS_MS: Record<SolarStage, number> = {
   dawn:   150_000,
@@ -113,11 +112,7 @@ export function useSolarEngine(): SolarEngineState {
     }
   }, [getCtx]);
 
-  // ── Envelope & Audio Calculation (sine‑wave) ─────────────────────────────
-
-  const HALF_DURATION = TOTAL_DURATION_S * 0.5;       // 150 s — ramp‑up end
-  const PLATEAU_END   = TOTAL_DURATION_S * 0.7;        // 210 s — plateau end
-  const FADE_DURATION = TOTAL_DURATION_S * 0.3;        //  90 s — ramp‑down length
+  // ── Envelope & Audio Calculation (pure sine‑wave, symmetrical) ──────────
 
   const updateSystemEnvelopeGains = useCallback(() => {
     if (!runningRef.current) return;
@@ -125,28 +120,19 @@ export function useSolarEngine(): SolarEngineState {
     const clamped = Math.min(elapsedSeconds, TOTAL_DURATION_S);
     setElapsed(Math.floor(clamped));
 
-    // ── Sine‑wave envelope ────────────────────────────────────────────────
-    // Phase 1 (0–150 s) : sin‑ramp-  0 → 1
-    // Phase 2 (150–210 s): plateau    1
-    // Phase 3 (210–300 s): cos‑ramp   1 → 0
-    let envelopeGain: number;
-
-    if (clamped < HALF_DURATION) {
-      // sin(π/2 * t/150) smoothly rises from 0 to 1
-      envelopeGain = Math.sin((clamped / HALF_DURATION) * Math.PI / 2);
-    } else if (clamped < PLATEAU_END) {
-      envelopeGain = 1;
-    } else {
-      // cos(π/2 * (t-210)/90) smoothly falls from 1 to 0
-      const fadeT = Math.min((clamped - PLATEAU_END) / FADE_DURATION, 1);
-      envelopeGain = Math.cos(fadeT * Math.PI / 2);
-    }
-
-    if (clamped >= TOTAL_DURATION_S) envelopeGain = 0;
+    // Pure sine wave — perfectly symmetrical:
+    //   sin(0)     = 0  at t=0   (silent)
+    //   sin(π/2)   = 1  at t=150 (peak at 2:30)
+    //   sin(π)     = 0  at t=300 (silent)
+    // Ramp‑up and ramp‑down are both 150 s — equally gradual.
+    const envelopeGain = clamped >= TOTAL_DURATION_S
+      ? 0
+      : Math.sin((clamped / TOTAL_DURATION_S) * Math.PI);
 
     // ── Route gain to the audio graph ─────────────────────────────────────
     if (bypassGainNodeRef.current && hpfGainNodeRef.current) {
-      const useHpf = clamped >= PLATEAU_END; // HPF path during ramp‑down
+      // HPF path activates at 70 % (210 s) for the ethereal fade
+      const useHpf = clamped >= TOTAL_DURATION_S * 0.7;
       const ctx = getCtx();
       if (useHpf) {
         bypassGainNodeRef.current.gain.setValueAtTime(0, ctx.currentTime);

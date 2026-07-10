@@ -444,20 +444,10 @@ function IntensityBadge({ intensity }: { intensity: number }) {
   );
 }
 
-// ── Sine‑wave envelope visualiser ──────────────────────────────────────────────
+// ── Sine‑wave envelope visualiser (pure sine, symmetrical) ─────────────────
 function sineEnvelopeIntensity(elapsed: number, totalDuration: number): number {
-  const half = totalDuration * 0.5;  // 150 s
-  const plateauEnd = totalDuration * 0.7; // 210 s
-  const fadeLen = totalDuration * 0.3;    // 90 s
   const t = Math.min(elapsed, totalDuration);
-  if (t < half) {
-    return Math.sin((t / half) * Math.PI / 2);
-  } else if (t < plateauEnd) {
-    return 1;
-  } else {
-    const ft = Math.min((t - plateauEnd) / fadeLen, 1);
-    return Math.cos(ft * Math.PI / 2);
-  }
+  return Math.sin((t / totalDuration) * Math.PI);
 }
 
 function WaveformGraph({ elapsed, totalDuration }: {
@@ -482,9 +472,8 @@ function WaveformGraph({ elapsed, totalDuration }: {
 
   return (
     <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-10" preserveAspectRatio="none">
-      {/* Phase guide lines */}
+      {/* Peak guideline */}
       <line x1={w * 0.5} y1={h} x2={w * 0.5} y2={h - 6} stroke="#ffffff12" strokeWidth="1" />
-      <line x1={w * 0.7} y1={h} x2={w * 0.7} y2={h - 6} stroke="#ffffff12" strokeWidth="1" />
       {/* Envelope curve */}
       <path d={pathD} fill="none" stroke="url(#envGrad)" strokeWidth="1.5"
         strokeLinecap="round" strokeLinejoin="round" />
@@ -493,8 +482,8 @@ function WaveformGraph({ elapsed, totalDuration }: {
         style={{ transition: "cx 0.1s linear, cy 0.1s linear" }} />
       {/* Phase labels */}
       <text x={w * 0.25} y={h - 3} fill="#ffffff18" fontSize="8" textAnchor="middle" fontFamily="monospace">RISE</text>
-      <text x={w * 0.6}  y={h - 3} fill="#ffffff18" fontSize="8" textAnchor="middle" fontFamily="monospace">PEAK</text>
-      <text x={w * 0.85} y={h - 3} fill="#ffffff18" fontSize="8" textAnchor="middle" fontFamily="monospace">FADE</text>
+      <text x={w * 0.5}  y={3}   fill="#facc1560" fontSize="8" textAnchor="middle" fontFamily="monospace" fontWeight="bold">PEAK</text>
+      <text x={w * 0.75} y={h - 3} fill="#ffffff18" fontSize="8" textAnchor="middle" fontFamily="monospace">FADE</text>
       <defs>
         <linearGradient id="envGrad" x1="0" y1="0" x2="1" y2="0">
           <stop offset="0%"   stopColor="#f97316" />
