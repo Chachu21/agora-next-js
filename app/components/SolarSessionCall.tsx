@@ -129,8 +129,8 @@ export default function SolarSessionCall({
     await agora.leave();
   }, [solar, agora]);
 
-  // Speaker toggle only on desktop — mobile uses native audio routing (earpiece)
-  const showSpeakerToggle = !isMobile;
+  // Speaker toggle — visible on all devices
+  const showSpeakerToggle = true;
 
   // Auto-leave when call duration reaches 5 minutes (300 seconds)
   useEffect(() => {

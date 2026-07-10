@@ -72,34 +72,37 @@ export function useAgoraCall(config?: AgoraCallConfig): AgoraCallState {
   /** Set sink ID on all tracked remote audio elements */
   const applyOutputDevice = useCallback(async (speaker: boolean) => {
     const devices = await navigator.mediaDevices.enumerateDevices().catch(() => [] as MediaDeviceInfo[]);
-    let sinkId = "";
-    if (!speaker) {
-      // Try to find an earpiece/communications output device
+    let sinkId: string | null = null;
+
+    if (speaker) {
+      // Speaker mode → default output (empty string). On iOS with a
+      // WebRTC session this explicitly routes to the loudspeaker.
+      sinkId = "";
+    } else {
+      // Earpiece mode → find the receiver/earpiece device
       const earpiece = devices.find(d =>
         d.kind === "audiooutput" &&
-        /commun|earpiece|handset/i.test(d.label)
+        /receiver|earpiece|handset|commun/i.test(d.label)
       );
-      sinkId = earpiece?.deviceId ?? "";
+      sinkId = earpiece?.deviceId ?? null; // null = leave natural routing
     }
+
     for (const el of remoteAudioEls.current.values()) {
-      if (typeof (el as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }).setSinkId === "function") {
-        await (el as HTMLAudioElement & { setSinkId: (id: string) => Promise<void> }).setSinkId(sinkId).catch(() => {});
+      const fn = (el as HTMLAudioElement & { setSinkId?: (id: string, info?: unknown) => Promise<void> }).setSinkId;
+      if (typeof fn === "function") {
+        // Only call setSinkId when we have an explicit target.
+        // When sinkId is null we skip the call, letting the system use
+        // its natural audio route (earpiece on iOS with WebRTC).
+        if (sinkId !== null) {
+          await fn.call(el, sinkId).catch(() => {});
+        }
       }
     }
   }, []);
 
   /** Play remote audio track via a managed <audio> element for sink control */
-  const playRemoteTrack = useCallback(async (user: IAgoraRTCRemoteUser, speaker: boolean) => {
+  const playRemoteTrack = useCallback(async (user: IAgoraRTCRemoteUser) => {
     if (!user.audioTrack) return;
-
-    // On mobile, let Agora handle playback natively — this routes audio
-    // through the system's voice-call path (earpiece) like a normal phone call.
-    // Extracting the MediaStreamTrack and using our own <audio> element would
-    // break that routing and force audio through the speaker.
-    if (config?.isMobile) {
-      user.audioTrack.play();
-      return;
-    }
 
     // Remove old element if any
     const old = remoteAudioEls.current.get(user.uid);
@@ -124,11 +127,12 @@ export function useAgoraCall(config?: AgoraCallConfig): AgoraCallState {
       user.audioTrack.play();
     }
 
-    // Apply correct output device (desktop only — mobile handled above)
-    if (typeof (el as HTMLAudioElement & { setSinkId?: unknown }).setSinkId === "function") {
-      await applyOutputDevice(speaker);
-    }
-  }, [applyOutputDevice, config?.isMobile]);
+    // IMPORTANT: Do NOT call applyOutputDevice here.
+    // Let the audio play through the system's natural route (earpiece on iOS
+    // when a WebRTC session is active, speaker on desktop). Calling
+    // setSinkId("") on initial playback overrides the natural earpiece routing
+    // on iOS. The user can toggle via the speaker button later.
+  }, []);
 
   // ── join ──────────────────────────────────────────────────────────────────
   const join = useCallback(async (channel: string) => {
@@ -160,7 +164,7 @@ export function useAgoraCall(config?: AgoraCallConfig): AgoraCallState {
       client.on("user-published", async (u: IAgoraRTCRemoteUser, mediaType: "audio" | "video") => {
         await client.subscribe(u, mediaType);
         if (mediaType === "audio") {
-          await playRemoteTrack(u, speakerMode);
+          await playRemoteTrack(u);
           remoteMap.set(u.uid, { uid: u.uid, isSpeaking: true });
           syncRemotes();
         }
@@ -231,10 +235,8 @@ export function useAgoraCall(config?: AgoraCallConfig): AgoraCallState {
   const toggleSpeaker = useCallback(async () => {
     const next = !speakerMode;
     setSpeakerMode(next);
-    if (!config?.isMobile) {
-      await applyOutputDevice(next);
-    }
-  }, [speakerMode, applyOutputDevice, config?.isMobile]);
+    await applyOutputDevice(next);
+  }, [speakerMode, applyOutputDevice]);
 
   useEffect(() => {
     return () => {
