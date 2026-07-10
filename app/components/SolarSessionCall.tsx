@@ -23,20 +23,29 @@ const STAGES: Record<SolarStage, { label: string; icon: string; color: string; d
   sunset: { label: "Sunset", icon: "🌃", color: "#06b6d4", desc: "HPF 5 kHz · brightness mod" },
 };
 
+function formatTime(s: number) {
+  const m = Math.floor(s / 60);
+  const sec = Math.floor(s % 60);
+  return `${m}:${sec.toString().padStart(2, "0")}`;
+}
+
 // ── Props ─────────────────────────────────────────────────────────────────────
 interface Props {
   languagePair?: string;
   city?: string;
   channel?: string;
+  isMobile?: boolean;
 }
 
 export default function SolarSessionCall({
   languagePair = "EN-ES",
   city = "Tokyo",
   channel: defaultChannel = "solar-session",
+  isMobile = false,
 }: Props) {
   const solar = useSolarEngine();
   const agora = useAgoraCall({
+    isMobile,
     processAudioTrack: solar.processMicTrack,
   });
 
@@ -283,6 +292,23 @@ export default function SolarSessionCall({
           ))}
         </div>
 
+        {/* Call progress bar */}
+        <div className="flex flex-col gap-1">
+          <div className="flex justify-between text-[10px] font-mono text-white/30">
+            <span>{formatTime(solar.elapsed)}</span>
+            <span>{formatTime(solar.totalDuration)}</span>
+          </div>
+          <div className="w-full h-1 rounded-full bg-white/8 overflow-hidden">
+            <div
+              className="h-full rounded-full transition-all duration-1000"
+              style={{
+                width: `${Math.min((solar.elapsed / solar.totalDuration) * 100, 100)}%`,
+                background: `linear-gradient(90deg, ${stage.color}80, ${stage.color})`,
+              }}
+            />
+          </div>
+        </div>
+
         {/* Status */}
         <div className="flex items-center justify-center gap-2">
           <span className="w-2 h-2 rounded-full bg-emerald-400" style={{ boxShadow: "0 0 8px #4ade80" }} />
@@ -301,6 +327,15 @@ export default function SolarSessionCall({
           </Btn>
           <Btn id="night-btn" onClick={solar.toggleNightMode} variant="ghost" title="Night Switch">
             <MoonIcon />
+          </Btn>
+          {/* Speaker / Earpiece toggle — shown on all devices */}
+          <Btn
+            id="speaker-btn"
+            onClick={agora.toggleSpeaker}
+            variant={agora.speakerMode ? "default" : "ghost"}
+            title={agora.speakerMode ? "Switch to Earpiece" : "Switch to Speaker"}
+          >
+            {agora.speakerMode ? <SpeakerIcon /> : <EarpieceIcon />}
           </Btn>
         </div>
 
@@ -392,6 +427,25 @@ function MoonIcon() {
   return (
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
       <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+    </svg>
+  );
+}
+
+function SpeakerIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+      <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+      <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+    </svg>
+  );
+}
+
+function EarpieceIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M3 18v-6a9 9 0 0 1 18 0v6" />
+      <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" />
     </svg>
   );
 }

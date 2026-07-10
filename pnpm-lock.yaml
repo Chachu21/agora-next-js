@@ -14,6 +14,9 @@ importers:
       next:
         specifier: 16.2.10
         version: 16.2.10(@babel/core@7.29.7)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
+      node-device-detector:
+        specifier: ^2.2.6
+        version: 2.2.6
       react:
         specifier: 19.2.4
         version: 19.2.4
@@ -1661,6 +1664,10 @@ packages:
         optional: true
       sass:
         optional: true
+
+  node-device-detector@2.2.6:
+    resolution: {integrity: sha512-j6TllbEin2L3RFN5kzQgpbOF1MMo6QKbIDCuU0/HsibHrwGR6peJv6mNYrSNfAMB0t1EcktnnaPseCnXoYpgPg==}
+    engines: {node: '>= 10.x', npm: '>= 6.x'}
 
   node-domexception@1.0.0:
     resolution: {integrity: sha512-/jKZoMpw0F8GRwl4/eLROPA3cfcXtLApP0QzLmUT/HuPCZWyB7IY9ZrMeKw2O/nFIqPQB3PVM9aYm0F312AXDQ==}
@@ -3844,6 +3851,8 @@ snapshots:
     transitivePeerDependencies:
       - '@babel/core'
       - babel-plugin-macros
+
+  node-device-detector@2.2.6: {}
 
   node-domexception@1.0.0: {}
 
