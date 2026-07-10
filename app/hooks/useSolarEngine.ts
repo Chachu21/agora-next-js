@@ -22,6 +22,7 @@ const STAGE_DURATIONS_MS: Record<SolarStage, number> = {
 };
 
 const DB_NEGATIVE_40_LINEAR = Math.pow(10, -40 / 20); // ≈ 0.01
+const SUNSET_HPF_GAIN_LINEAR = Math.pow(10, -20 / 20); // ≈ 0.1 (−20 dB) — brightness layer level
 export type SolarStage = "dawn" | "noon" | "dusk" | "sunset";
 
 export interface SolarEngineState {
@@ -49,6 +50,10 @@ export function useSolarEngine(): SolarEngineState {
   const ctxRef = useRef<AudioContext | null>(null);
   const runningRef = useRef(false);
   const startTimeRef = useRef<number>(0);
+
+  // Track current stage synchronously for the gain-update loop (state updates
+  // are async, and the loop runs on a 100ms timer independent of re-renders).
+  const stageRef = useRef<SolarStage>("dawn");
 
   const generatorNodesRef = useRef<AudioNode[]>([]);
   const stageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -128,20 +133,26 @@ export function useSolarEngine(): SolarEngineState {
     //   t=300: 0       (silent)
     //
     // Squaring makes both ends much quieter while keeping the peak at 100 %.
-    // The HPF path is NOT used for transmitted audio (it would choke voice
-    // at 5 kHz). The bypass path (full‑range) runs the entire session so
-    // users can hear each other clearly until the gain naturally fades out.
     const raw = Math.sin((clamped / TOTAL_DURATION_S) * Math.PI);
     const envelopeGain = clamped >= TOTAL_DURATION_S ? 0 : raw * raw;
 
     // ── Route gain to the audio graph ─────────────────────────────────────
     const ctx = getCtx();
     if (bypassGainNodeRef.current) {
+      // Bypass path carries the full-range envelope-following signal at all
+      // times, including Sunset — this is what keeps overall loudness
+      // constant while the HPF "brightness" layer sits on top of it.
       bypassGainNodeRef.current.gain.setValueAtTime(envelopeGain, ctx.currentTime);
     }
-    // Keep the HPF gain at 0 — it's not used for the transmitted path.
+
+    // ── HPF ("brightness") path ────────────────────────────────────────────
+    // Only audible during Sunset. Every other stage keeps it hard-muted so
+    // it can't bleed into Dawn/Noon/Dusk. During Sunset it's held at a fixed
+    // low level (~-20dB) — the Q sweep in runSunset() modulates timbre, not
+    // loudness, so this stays constant rather than following the envelope.
     if (hpfGainNodeRef.current) {
-      hpfGainNodeRef.current.gain.setValueAtTime(0, ctx.currentTime);
+      const hpfLevel = stageRef.current === "sunset" ? SUNSET_HPF_GAIN_LINEAR : 0;
+      hpfGainNodeRef.current.gain.setValueAtTime(hpfLevel, ctx.currentTime);
     }
 
     // ── Push state for the UI ─────────────────────────────────────────────
@@ -158,6 +169,11 @@ export function useSolarEngine(): SolarEngineState {
     clearGenerators();
     initGraph();
 
+    // Sunset's brightness layer must never bleed into Dawn.
+    if (hpfGainNodeRef.current) {
+      hpfGainNodeRef.current.gain.setValueAtTime(0, ctx.currentTime);
+    }
+
     // Sub-bass ambient tone sweeping 80→120 Hz over the dawn stage
     const osc = ctx.createOscillator();
     osc.type = "sine";
@@ -172,14 +188,25 @@ export function useSolarEngine(): SolarEngineState {
   }, [getCtx, clearGenerators, initGraph]);
 
   const runNoon = useCallback(() => {
+    const ctx = getCtx();
     clearGenerators();
-    // No ambient tone — just clean mic pass‑through at peak gain
-  }, [clearGenerators]);
+    // No ambient tone — just clean mic pass‑through at peak gain.
+
+    // Sunset's brightness layer must never bleed into Noon.
+    if (hpfGainNodeRef.current) {
+      hpfGainNodeRef.current.gain.setValueAtTime(0, ctx.currentTime);
+    }
+  }, [getCtx, clearGenerators]);
 
   const runDusk = useCallback(() => {
     const ctx = getCtx();
     clearGenerators();
     initGraph();
+
+    // Sunset's brightness layer must never bleed into Dusk.
+    if (hpfGainNodeRef.current) {
+      hpfGainNodeRef.current.gain.setValueAtTime(0, ctx.currentTime);
+    }
 
     // One-shot 150 Hz pulse (Dusk midpoint sound)
     const osc = ctx.createOscillator();
@@ -201,7 +228,11 @@ export function useSolarEngine(): SolarEngineState {
     clearGenerators();
     initGraph();
 
-    // Brightness modulation via Q
+    // Brightness modulation via Q. The HPF gain itself is driven by
+    // updateSystemEnvelopeGains (fixed ~-20dB while stage === "sunset"),
+    // so this sweep changes timbre, not loudness. bypassGainNode keeps
+    // following the normal envelope in parallel, which is what makes
+    // overall gain feel constant despite the HPF layer switching on.
     if (hpfNodeRef.current) {
       hpfNodeRef.current.Q.setValueAtTime(0.707, ctx.currentTime);
       hpfNodeRef.current.Q.linearRampToValueAtTime(8.0, ctx.currentTime + 4.0);
@@ -218,6 +249,7 @@ export function useSolarEngine(): SolarEngineState {
   }, []);
 
   const activateStage = useCallback((s: SolarStage) => {
+    stageRef.current = s;
     switch (s) {
       case "dawn":   runDawn();   break;
       case "noon":   runNoon();   break;
@@ -248,6 +280,7 @@ export function useSolarEngine(): SolarEngineState {
   const start = useCallback(() => {
     runningRef.current = true;
     startTimeRef.current = Date.now();
+    stageRef.current = "dawn";
     setStage("dawn");
     setElapsed(0);
     setIntensity(0);
@@ -283,6 +316,7 @@ export function useSolarEngine(): SolarEngineState {
         clearGenerators();
         // Reset call start time on Night Switch
         startTimeRef.current = Date.now();
+        stageRef.current = "dawn";
         setStage("dawn");
         setElapsed(0);
         setTimeout(() => { if (runningRef.current) activateStage("dawn"); }, 50);

@@ -349,10 +349,12 @@ export default function SolarSessionCall({
 
         {/* Status */}
         <div className="flex items-center justify-center gap-2">
-          <span className="w-2 h-2 rounded-full bg-emerald-400" style={{ boxShadow: "0 0 8px #4ade80" }} />
+          <span className={`w-2 h-2 rounded-full ${agora.status === "reconnecting" ? "bg-amber-400 animate-pulse" : "bg-emerald-400"}`}
+            style={{ boxShadow: `0 0 8px ${agora.status === "reconnecting" ? "#f59e0b" : "#4ade80"}` }} />
           <span className="text-white/40 text-xs font-mono">
-            Live · {allParticipants.length} participant{allParticipants.length !== 1 ? "s" : ""} · #{channel}
+            {agora.status === "reconnecting" ? "Reconnecting" : "Live"} · {allParticipants.length} participant{allParticipants.length !== 1 ? "s" : ""} · #{channel}
           </span>
+          <NetworkIndicator quality={agora.networkQuality} />
         </div>
 
         {/* Controls */}
@@ -413,6 +415,38 @@ function ParticipantCard({ label, volume, isMuted, isLocal, stageColor }: {
           style={{ width: `${Math.min(volume, 100)}%`, background: isSpeaking ? stageColor : "#ffffff20" }} />
       </div>
       <span className="text-white/50 text-xs">{label}{isLocal ? " (you)" : ""}</span>
+    </div>
+  );
+}
+
+// ── Network quality indicator (0–3 bars) ─────────────────────────────────────
+function NetworkIndicator({ quality }: { quality: number }) {
+  // Agora quality: 0=unknown, 1=excellent, 2=good, 3=poor, 4=bad, 5=very bad, 6=disconnected
+  const bars = quality <= 1 ? 3 : quality <= 2 ? 2 : quality <= 3 ? 1 : 0;
+  const color =
+    bars === 3 ? "#22c55e" :
+    bars === 2 ? "#f59e0b" :
+    bars === 1 ? "#ef4444" :
+                "#6b7280";
+  const label =
+    bars === 3 ? "Excellent" :
+    bars === 2 ? "Fair" :
+    bars === 1 ? "Poor" :
+                "No signal";
+  return (
+    <div className="flex items-center gap-1.5" aria-label={`Network: ${label}`}>
+      <div className="flex gap-[2px] items-end h-3">
+        {[1, 2, 3].map((i) => (
+          <div key={i} style={{
+            width: 3, height: i * 3 + 2, borderRadius: 1,
+            backgroundColor: i <= bars ? color : "rgba(255,255,255,0.15)",
+            transition: "background-color 0.5s ease",
+          }} />
+        ))}
+      </div>
+      <span className="text-[9px] font-mono" style={{ color }}>
+        {bars === 3 ? "" : label}
+      </span>
     </div>
   );
 }

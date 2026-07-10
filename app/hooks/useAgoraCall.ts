@@ -7,7 +7,7 @@ import type {
 } from "agora-rtc-sdk-ng";
 import { fetchAgoraToken } from "../lib/agoraTokenClient";
 
-export type CallStatus = "idle" | "connecting" | "connected" | "disconnected" | "error";
+export type CallStatus = "idle" | "connecting" | "connected" | "reconnecting" | "disconnected" | "error";
 
 export interface RemoteParticipant { uid: number | string; isSpeaking: boolean; }
 
@@ -18,6 +18,7 @@ export interface AgoraCallState {
   speakerMode: boolean;
   localUid: number | null;
   localVolume: number;
+  networkQuality: number; // 0–6 Agora scale (0=unknown, 1=excellent, 6=disconnected)
   remoteParticipants: RemoteParticipant[];
   join: (channel: string) => Promise<void>;
   leave: () => Promise<void>;
@@ -41,8 +42,10 @@ export function useAgoraCall(config?: AgoraCallConfig): AgoraCallState {
   const [localVolume, setLocalVolume] = useState(0);
   const [remoteParticipants, setRemoteParticipants] = useState<RemoteParticipant[]>([]);
   const [localMediaTrack, setLocalMediaTrack] = useState<MediaStreamTrack | null>(null);
+  const [networkQuality, setNetworkQuality] = useState(0); // 0–6 Agora scale
 
   const clientRef      = useRef<IAgoraRTCClient | null>(null);
+  const channelRef     = useRef<string | null>(null);
   const micRef         = useRef<IMicrophoneAudioTrack | null>(null);
   const customTrackRef = useRef<ILocalAudioTrack | null>(null);
   const sdkRef         = useRef<IAgoraRTC | null>(null);
@@ -101,6 +104,8 @@ export function useAgoraCall(config?: AgoraCallConfig): AgoraCallState {
       const APP_ID = process.env.NEXT_PUBLIC_AGORA_APP_ID ?? "";
       if (!APP_ID) throw new Error("NEXT_PUBLIC_AGORA_APP_ID is not set in .env");
 
+      channelRef.current = channel;
+
       const client = AgoraRTC.createClient({
         mode: "rtc", codec: "vp8",
         audioScenario: "game_streaming" as "game_streaming",
@@ -115,13 +120,16 @@ export function useAgoraCall(config?: AgoraCallConfig): AgoraCallState {
         remoteMap.set(u.uid, { uid: u.uid, isSpeaking: false });
         syncRemotes();
       });
-      client.on("user-left",    (u: IAgoraRTCRemoteUser) => {
+      client.on("user-left",    (u: IAgoraRTCRemoteUser, reason?: string) => {
         const el = remoteAudioEls.current.get(u.uid);
         if (el) { el.pause(); el.remove(); remoteAudioEls.current.delete(u.uid); }
         remoteAudioModeRef.current.delete(u.uid);
         remoteUsersRef.current.delete(u.uid);
         remoteMap.delete(u.uid);
         syncRemotes();
+        if (reason === "ServerTimeOut") {
+          console.warn("[AgoraCall] Partner timed out, uid:", u.uid);
+        }
       });
       client.on("user-published", async (u: IAgoraRTCRemoteUser, mediaType: "audio" | "video") => {
         await client.subscribe(u, mediaType);
@@ -135,6 +143,36 @@ export function useAgoraCall(config?: AgoraCallConfig): AgoraCallState {
       client.on("user-unpublished", (u: IAgoraRTCRemoteUser) => {
         const p = remoteMap.get(u.uid);
         if (p) { remoteMap.set(u.uid, { ...p, isSpeaking: false }); syncRemotes(); }
+      });
+
+      // ── New event handlers ────────────────────────────────────────────────
+
+      client.on("connection-state-change", (curState, prevState) => {
+        if (curState === "RECONNECTING") setStatus("reconnecting");
+        if (curState === "CONNECTED" && prevState === "RECONNECTING") setStatus("connected");
+        if (curState === "DISCONNECTED" && prevState !== "CONNECTING") {
+          setStatus("disconnected");
+          setRemoteParticipants([]);
+        }
+      });
+
+      client.on("network-quality", (stats) => {
+        setNetworkQuality(Math.max(stats.uplinkNetworkQuality, stats.downlinkNetworkQuality));
+      });
+
+      client.on("token-privilege-will-expire", async () => {
+        try {
+          const ch = channelRef.current;
+          if (!ch || !client.uid) return;
+          const { token } = await fetchAgoraToken(ch);
+          await client.renewToken(token);
+        } catch (err) {
+          console.error("[AgoraCall] Token renewal failed:", err);
+        }
+      });
+
+      client.on("exception", (event) => {
+        console.warn("[AgoraCall] SDK exception:", event);
       });
 
       const { token, uid } = await fetchAgoraToken(channel);
@@ -185,7 +223,9 @@ export function useAgoraCall(config?: AgoraCallConfig): AgoraCallState {
     setRemoteParticipants([]);
     setLocalUid(null);
     setIsMuted(false);
+    setNetworkQuality(0);
     setErrorMsg(null);
+    channelRef.current = null;
     setStatus("disconnected");
   }, [stopVolumePolling]);
 
@@ -267,6 +307,7 @@ export function useAgoraCall(config?: AgoraCallConfig): AgoraCallState {
 
   return {
     status, errorMsg, isMuted, speakerMode, localUid, localVolume,
+    networkQuality,
     remoteParticipants, join, leave, toggleMute, toggleSpeaker, localMediaTrack,
   };
 }
