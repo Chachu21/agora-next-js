@@ -159,7 +159,7 @@ export function useSolarEngine(): SolarEngineState {
     const pct = Math.round(envelopeGain * 100);
     setIntensity(pct);
     // Expose dB with a −40 dB floor (displayed as "−40 dB" below that threshold)
-    setSystemGainDb(pct <= 0 ? -40 : Math.max(-40, Math.round(20 * Math.log10(envelopeGain))));
+    setSystemGainDb(pct <= 0 ? -20 : Math.max(-20, Math.round(20 * Math.log10(envelopeGain))));
   }, [getCtx]);
 
   // ── Stage runners ────────────────────────────────────────────────────────

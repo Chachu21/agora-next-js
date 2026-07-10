@@ -453,8 +453,8 @@ function NetworkIndicator({ quality }: { quality: number }) {
 
 // ── Intensity badge (dB, clamped at −40) ──────────────────────────────────────
 function intensityToDbfs(pct: number): { db: number; label: string } {
-  if (pct <= 0) return { db: -40, label: "Silent" };
-  const db = Math.max(-40, Math.round(20 * Math.log10(pct / 100)));
+  if (pct <= 0) return { db: -20, label: "Silent" };
+  const db = Math.max(-20, Math.round(20 * Math.log10(pct / 100)));
   const label =
     db >= -1   ? "Peak" :
     db >= -6   ? "Loud" :
@@ -467,7 +467,7 @@ function intensityToDbfs(pct: number): { db: number; label: string } {
 
 function IntensityBadge({ intensity }: { intensity: number }) {
   const { db, label } = intensityToDbfs(intensity);
-  const display = db <= -40 ? "−∞" : `${db} dB`;
+  const display = db <= -20 ? "−∞" : `${db} dB`;
   const color =
     db >= -1   ? "#facc15" :
     db >= -6   ? "#f97316" :
