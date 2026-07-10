@@ -1,0 +1,350 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useAgoraCall } from "../hooks/useAgoraCall";
+import { useSolarEngine, type SolarStage } from "../hooks/useSolarEngine";
+
+// ── Language data ─────────────────────────────────────────────────────────────
+const LANGUAGES: Record<string, string> = {
+  EN: "English", ES: "Español", JA: "日本語",
+  FR: "Français", DE: "Deutsch", PT: "Português", ZH: "中文", KO: "한국어",
+};
+
+function parseLangPair(pair: string): [string, string] {
+  const [a, b] = pair.split("-");
+  return [a?.toUpperCase() || "EN", b?.toUpperCase() || "ES"];
+}
+
+// ── Stage config ──────────────────────────────────────────────────────────────
+const STAGES: Record<SolarStage, { label: string; icon: string; color: string; desc: string }> = {
+  dawn:   { label: "Dawn",   icon: "🌅", color: "#f97316", desc: "100 Hz sub-bass · −40 dBFS" },
+  noon:   { label: "Noon",   icon: "☀️", color: "#facc15", desc: "Absolute silence" },
+  dusk:   { label: "Dusk",   icon: "🌇", color: "#a855f7", desc: "150 Hz breathe pulse · 3 s" },
+  sunset: { label: "Sunset", icon: "🌃", color: "#06b6d4", desc: "HPF 5 kHz · brightness mod" },
+};
+
+// ── Props ─────────────────────────────────────────────────────────────────────
+interface Props {
+  languagePair?: string;
+  city?: string;
+  channel?: string;
+}
+
+export default function SolarSessionCall({
+  languagePair = "EN-ES",
+  city = "Tokyo",
+  channel: defaultChannel = "solar-session",
+}: Props) {
+  const agora = useAgoraCall();
+  const solar = useSolarEngine();
+
+  const [channel, setChannel] = useState(defaultChannel);
+  const [langs] = useState(() => parseLangPair(languagePair));
+  const [langIdx, setLangIdx] = useState(0);
+  const engineStarted = useRef(false);
+
+  const activeLang = LANGUAGES[langs[langIdx]] ?? langs[langIdx];
+  const stage = STAGES[solar.stage];
+
+  // Wire Agora track → Solar engine once connected
+  useEffect(() => {
+    if (agora.status === "connected" && agora.localMediaTrack && !engineStarted.current) {
+      engineStarted.current = true;
+      solar.attachAgoraTrack(agora.localMediaTrack);
+      solar.start();
+    }
+  }, [agora.status, agora.localMediaTrack, solar]);
+
+  const handleJoin = useCallback(async () => {
+    if (!channel.trim()) return;
+    await agora.join(channel.trim().toLowerCase().replace(/\s+/g, "-"));
+  }, [agora, channel]);
+
+  const handleLeave = useCallback(async () => {
+    solar.stop();
+    engineStarted.current = false;
+    await agora.leave();
+  }, [solar, agora]);
+
+  // Night mode body override
+  useEffect(() => {
+    document.documentElement.style.background = solar.nightMode ? "#000" : "";
+    return () => { document.documentElement.style.background = ""; };
+  }, [solar.nightMode]);
+
+  // ── Night Mode Screen ────────────────────────────────────────────────────
+  if (solar.nightMode) {
+    return (
+      <div className="fixed inset-0 bg-black flex flex-col items-center justify-center z-50 gap-6">
+        <p className="text-white/30 text-xs tracking-[0.4em] uppercase">Night Switch · Active · {stage.label}</p>
+        <h1 className="text-white font-bold tracking-tighter" style={{ fontSize: "clamp(4rem,15vw,10rem)" }}>
+          {activeLang}
+        </h1>
+        <p className="text-white/40 text-lg tracking-widest uppercase">{city}</p>
+        <div className="flex gap-3 mt-10">
+          <Btn id="nm-mute" onClick={agora.toggleMute} variant={agora.isMuted ? "warn" : "ghost"} title={agora.isMuted ? "Unmute" : "Mute"}><MicIcon muted={agora.isMuted} /></Btn>
+          <Btn id="nm-sun" onClick={solar.toggleNightMode} variant="ghost" title="Exit night"><SunIcon /></Btn>
+          <Btn id="nm-end" onClick={handleLeave} variant="danger" title="End call"><PhoneOffIcon /></Btn>
+        </div>
+      </div>
+    );
+  }
+
+  // ── Lobby ────────────────────────────────────────────────────────────────
+  if (agora.status === "idle" || agora.status === "disconnected" || agora.status === "error") {
+    return (
+      <div className="min-h-screen bg-[#080810] flex items-center justify-center p-6 relative overflow-hidden">
+        {/* Background glow */}
+        <div className="absolute inset-0 pointer-events-none"
+          style={{ background: "radial-gradient(ellipse 70% 60% at 50% 40%, #f9731612, transparent)" }} />
+
+        <div className="relative z-10 w-full max-w-sm flex flex-col gap-8">
+          {/* Title */}
+          <div className="text-center">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/5 border border-white/10 text-white/40 text-xs tracking-widest uppercase mb-6">
+              <span className="w-1.5 h-1.5 rounded-full bg-orange-500 animate-pulse" />
+              Solar Session
+            </div>
+            <h1 className="text-white text-4xl font-bold tracking-tight">Voice Exchange</h1>
+            <p className="text-white/40 text-sm mt-2">{city} · {languagePair}</p>
+          </div>
+
+          {/* Stage preview pills */}
+          <div className="grid grid-cols-4 gap-2">
+            {(Object.entries(STAGES) as [SolarStage, typeof STAGES.dawn][]).map(([key, s]) => (
+              <div key={key} className="flex flex-col items-center gap-1.5 p-2 rounded-xl bg-white/3 border border-white/6">
+                <span className="text-lg">{s.icon}</span>
+                <span className="text-white/40 text-[10px] uppercase tracking-wide">{s.label}</span>
+              </div>
+            ))}
+          </div>
+
+          {/* Channel input */}
+          <div className="flex flex-col gap-2">
+            <label htmlFor="channel-input" className="text-white/50 text-xs tracking-widest uppercase px-1">Room Name</label>
+            <div className="flex gap-2">
+              <input
+                id="channel-input"
+                type="text"
+                value={channel}
+                onChange={e => setChannel(e.target.value)}
+                onKeyDown={e => e.key === "Enter" && handleJoin()}
+                placeholder="my-room"
+                className="flex-1 bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-white placeholder:text-white/20 text-sm outline-none focus:border-orange-500/50 transition-colors"
+              />
+            </div>
+            <p className="text-white/30 text-xs px-1">
+              Share the same room name with another browser tab to test two-user calls.
+            </p>
+          </div>
+
+          {/* Error */}
+          {agora.errorMsg && (
+            <div className="rounded-xl bg-red-500/10 border border-red-500/20 p-4 text-red-400 text-xs font-mono leading-relaxed">
+              {agora.errorMsg.includes("invalid vendor key")
+                ? "⚠ Invalid Agora App ID — verify NEXT_PUBLIC_AGORA_APP_ID in .env then restart the dev server."
+                : agora.errorMsg}
+            </div>
+          )}
+
+          {/* Join button */}
+          <button
+            id="join-btn"
+            onClick={handleJoin}
+            disabled={!channel.trim()}
+            className="w-full h-14 rounded-2xl bg-orange-500 hover:bg-orange-400 disabled:opacity-30 disabled:cursor-not-allowed text-white font-semibold text-base transition-all active:scale-95 shadow-lg shadow-orange-500/20"
+          >
+            Join Room
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // ── In-Call ──────────────────────────────────────────────────────────────
+  const allParticipants = [
+    { uid: agora.localUid ?? 0, label: "You", volume: agora.localVolume, isMuted: agora.isMuted, isLocal: true },
+    ...agora.remoteParticipants.map(r => ({ uid: r.uid, label: `User ${String(r.uid).slice(-4)}`, volume: r.isSpeaking ? 60 : 0, isMuted: false, isLocal: false })),
+  ];
+
+  return (
+    <div className="min-h-screen bg-[#080810] flex flex-col items-center justify-center p-6 relative overflow-hidden">
+      {/* Ambient stage glow */}
+      <div className="absolute inset-0 pointer-events-none transition-all duration-2000"
+        style={{ background: `radial-gradient(ellipse 80% 60% at 50% 40%, ${stage.color}14, transparent 70%)` }} />
+
+      <div className="relative z-10 w-full max-w-md flex flex-col gap-6">
+
+        {/* Header */}
+        <div className="text-center">
+          <button id="lang-btn" onClick={() => setLangIdx(i => (i + 1) % langs.length)}
+            className="group text-5xl font-bold tracking-tight transition-colors duration-500 cursor-pointer select-none"
+            style={{ color: stage.color }}>
+            {activeLang}
+          </button>
+          <p className="text-white/40 text-xs mt-1 tracking-widest uppercase">tap to swap · {city} · #{channel}</p>
+        </div>
+
+        {/* Stage pipeline */}
+        <div className="flex items-center">
+          {(["dawn","noon","dusk","sunset"] as SolarStage[]).map((s, i, arr) => {
+            const m = STAGES[s];
+            const isActive = s === solar.stage;
+            const isPast = arr.indexOf(solar.stage) > i;
+            return (
+              <div key={s} className="flex items-center flex-1">
+                <div className="flex flex-col items-center flex-1 gap-1">
+                  <div className="w-3 h-3 rounded-full transition-all duration-700"
+                    style={{ background: isActive ? m.color : isPast ? m.color + "55" : "#ffffff15",
+                      boxShadow: isActive ? `0 0 14px ${m.color}` : "none",
+                      transform: isActive ? "scale(1.5)" : "scale(1)" }} />
+                  <span className="text-[9px] transition-colors duration-500"
+                    style={{ color: isActive ? m.color : "#ffffff25" }}>{m.icon}</span>
+                </div>
+                {i < arr.length - 1 && (
+                  <div className="h-px flex-1 mx-0.5 transition-all duration-700"
+                    style={{ background: isPast ? `${m.color}50` : "#ffffff10" }} />
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Stage info card */}
+        <div className="rounded-2xl border border-white/6 bg-white/3 p-4 text-center transition-all duration-700"
+          style={{ boxShadow: `0 0 40px -12px ${stage.color}50` }}>
+          <span className="text-2xl">{stage.icon}</span>
+          <p className="text-white font-semibold mt-1">{stage.label}</p>
+          <p className="text-white/35 text-xs font-mono mt-0.5">{stage.desc}</p>
+        </div>
+
+        {/* Participants */}
+        <div className={`grid gap-3 ${allParticipants.length === 1 ? "grid-cols-1" : "grid-cols-2"}`}>
+          {allParticipants.map(p => (
+            <ParticipantCard key={String(p.uid)} {...p} stageColor={stage.color} />
+          ))}
+        </div>
+
+        {/* Status */}
+        <div className="flex items-center justify-center gap-2">
+          <span className="w-2 h-2 rounded-full bg-emerald-400" style={{ boxShadow: "0 0 8px #4ade80" }} />
+          <span className="text-white/40 text-xs font-mono">
+            Live · {allParticipants.length} participant{allParticipants.length !== 1 ? "s" : ""} · #{channel}
+          </span>
+        </div>
+
+        {/* Controls */}
+        <div className="flex items-center justify-center gap-4">
+          <Btn id="mute-btn" onClick={agora.toggleMute} variant={agora.isMuted ? "warn" : "default"} title={agora.isMuted ? "Unmute" : "Mute"}>
+            <MicIcon muted={agora.isMuted} />
+          </Btn>
+          <Btn id="end-btn" onClick={handleLeave} variant="danger" size="lg" title="End call">
+            <PhoneOffIcon />
+          </Btn>
+          <Btn id="night-btn" onClick={solar.toggleNightMode} variant="ghost" title="Night Switch">
+            <MoonIcon />
+          </Btn>
+        </div>
+
+        <p className="text-center text-white/15 text-xs">Solar Session · Procedural Audio Engine</p>
+      </div>
+    </div>
+  );
+}
+
+// ── Participant card ──────────────────────────────────────────────────────────
+function ParticipantCard({ label, volume, isMuted, isLocal, stageColor }: {
+  uid: number | string; label: string; volume: number;
+  isMuted: boolean; isLocal: boolean; stageColor: string;
+}) {
+  const isSpeaking = volume > 8 && !isMuted;
+  const initials = label.slice(0, 2).toUpperCase();
+  return (
+    <div className="flex flex-col items-center gap-3 p-4 rounded-2xl bg-white/3 border border-white/6">
+      {/* Avatar with speaking ring */}
+      <div className="relative">
+        <div className="w-16 h-16 rounded-full flex items-center justify-center text-white font-bold text-lg transition-all duration-200"
+          style={{ background: `linear-gradient(135deg, ${stageColor}40, ${stageColor}20)`,
+            boxShadow: isSpeaking ? `0 0 0 3px ${stageColor}, 0 0 20px ${stageColor}60` : "0 0 0 2px #ffffff10" }}>
+          {initials}
+        </div>
+        {isMuted && (
+          <div className="absolute -bottom-1 -right-1 w-5 h-5 rounded-full bg-[#080810] border border-white/10 flex items-center justify-center">
+            <MicIcon muted size={10} />
+          </div>
+        )}
+      </div>
+      {/* Volume bar */}
+      <div className="w-full h-1 rounded-full bg-white/10 overflow-hidden">
+        <div className="h-full rounded-full transition-all duration-75"
+          style={{ width: `${Math.min(volume, 100)}%`, background: isSpeaking ? stageColor : "#ffffff20" }} />
+      </div>
+      <span className="text-white/50 text-xs">{label}{isLocal ? " (you)" : ""}</span>
+    </div>
+  );
+}
+
+// ── Button ────────────────────────────────────────────────────────────────────
+const BTN_VARIANTS = {
+  default: "bg-white/8 hover:bg-white/14 border-white/10 text-white/80",
+  warn:    "bg-amber-500/20 hover:bg-amber-500/30 border-amber-400/30 text-amber-400",
+  danger:  "bg-red-500/20 hover:bg-red-500/30 border-red-500/30 text-red-400",
+  ghost:   "bg-transparent hover:bg-white/6 border-white/8 text-white/50 hover:text-white/80",
+};
+
+function Btn({ id, onClick, variant = "default", size = "md", title, children, disabled }: {
+  id: string; onClick: () => void; variant?: keyof typeof BTN_VARIANTS;
+  size?: "md" | "lg"; title: string; children: React.ReactNode; disabled?: boolean;
+}) {
+  return (
+    <button id={id} onClick={onClick} title={title} aria-label={title} disabled={disabled}
+      className={["rounded-2xl border backdrop-blur-sm transition-all duration-200 flex items-center justify-center focus:outline-none active:scale-95 disabled:opacity-30",
+        size === "lg" ? "w-16 h-16" : "w-12 h-12", BTN_VARIANTS[variant]].join(" ")}>
+      {children}
+    </button>
+  );
+}
+
+// ── Icons ─────────────────────────────────────────────────────────────────────
+function MicIcon({ muted = false, size = 18 }: { muted?: boolean; size?: number }) {
+  return muted ? (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <line x1="2" y1="2" x2="22" y2="22" /><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2" />
+      <path d="M5 10v2a7 7 0 0 0 12 0" /><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33" />
+      <path d="M9 9v3a3 3 0 0 0 5.12 2.12" /><line x1="12" y1="19" x2="12" y2="22" />
+    </svg>
+  ) : (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 2a3 3 0 0 1 3 3v7a3 3 0 0 1-6 0V5a3 3 0 0 1 3-3Z" />
+      <path d="M19 10v2a7 7 0 0 1-14 0v-2" /><line x1="12" y1="19" x2="12" y2="22" />
+    </svg>
+  );
+}
+
+function PhoneOffIcon() {
+  return (
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07A19.42 19.42 0 0 1 4.32 15" />
+      <path d="M2 2l20 20" />
+    </svg>
+  );
+}
+
+function MoonIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+    </svg>
+  );
+}
+
+function SunIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="12" cy="12" r="5" />
+      <line x1="12" y1="1" x2="12" y2="3" /><line x1="12" y1="21" x2="12" y2="23" />
+      <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" /><line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
+      <line x1="1" y1="12" x2="3" y2="12" /><line x1="21" y1="12" x2="23" y2="12" />
+    </svg>
+  );
+}
