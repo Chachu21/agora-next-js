@@ -417,37 +417,45 @@ function ParticipantCard({ label, volume, isMuted, isLocal, stageColor }: {
   );
 }
 
-// ── Intensity badge ────────────────────────────────────────────────────────────
-function IntensityBadge({ intensity }: { intensity: number }) {
+// ── Intensity badge (dB, clamped at −40) ──────────────────────────────────────
+function intensityToDbfs(pct: number): { db: number; label: string } {
+  if (pct <= 0) return { db: -40, label: "Silent" };
+  const db = Math.max(-40, Math.round(20 * Math.log10(pct / 100)));
   const label =
-    intensity >= 100 ? "Peak" :
-    intensity >= 85  ? "Nearly there" :
-    intensity >= 70  ? "Settling" :
-    intensity >= 50  ? "Halfway" :
-    intensity >= 30  ? "Building" :
-    intensity >= 10  ? "Starting" :
-    intensity > 0    ? "Faint" :
-                      "Silent";
+    db >= -1   ? "Peak" :
+    db >= -6   ? "Loud" :
+    db >= -12  ? "Moderate" :
+    db >= -20  ? "Quiet" :
+    db >= -30  ? "Faint" :
+                 "Near silence";
+  return { db, label };
+}
+
+function IntensityBadge({ intensity }: { intensity: number }) {
+  const { db, label } = intensityToDbfs(intensity);
+  const display = db <= -40 ? "−∞" : `${db} dB`;
   const color =
-    intensity >= 100 ? "#facc15" :
-    intensity >= 70  ? "#f97316" :
-    intensity >= 30  ? "#a855f7" :
-                      "#06b6d4";
+    db >= -1   ? "#facc15" :
+    db >= -6   ? "#f97316" :
+    db >= -12  ? "#a855f7" :
+    db >= -20  ? "#06b6d4" :
+                 "#4a90d9";
   return (
     <div className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-white/5 border border-white/10">
-      <span className="text-white/40 text-[9px] uppercase tracking-wider">Intensity</span>
+      <span className="text-white/40 text-[9px] uppercase tracking-wider">Level</span>
       <span className="text-sm font-bold font-mono tabular-nums" style={{ color }}>
-        {intensity}%
+        {display}
       </span>
       <span className="text-white/30 text-[9px] uppercase tracking-wider">{label}</span>
     </div>
   );
 }
 
-// ── Sine‑wave envelope visualiser (pure sine, symmetrical) ─────────────────
+// ── Sine‑wave envelope visualiser (sin², quieter ends) ────────────────────
 function sineEnvelopeIntensity(elapsed: number, totalDuration: number): number {
   const t = Math.min(elapsed, totalDuration);
-  return Math.sin((t / totalDuration) * Math.PI);
+  const raw = Math.sin((t / totalDuration) * Math.PI);
+  return raw * raw;
 }
 
 function WaveformGraph({ elapsed, totalDuration }: {

@@ -120,33 +120,35 @@ export function useSolarEngine(): SolarEngineState {
     const clamped = Math.min(elapsedSeconds, TOTAL_DURATION_S);
     setElapsed(Math.floor(clamped));
 
-    // Pure sine wave — perfectly symmetrical:
-    //   sin(0)     = 0  at t=0   (silent)
-    //   sin(π/2)   = 1  at t=150 (peak at 2:30)
-    //   sin(π)     = 0  at t=300 (silent)
-    // Ramp‑up and ramp‑down are both 150 s — equally gradual.
-    const envelopeGain = clamped >= TOTAL_DURATION_S
-      ? 0
-      : Math.sin((clamped / TOTAL_DURATION_S) * Math.PI);
+    // Sine‑squared envelope — sin²(π·t/300):
+    //   t=0:   0       (silent)
+    //   t=150: 1       (peak at 2:30)
+    //   t=240: ~0.35   (last minute — already quiet)
+    //   t=270: ~0.10   (last 30 s — very quiet)
+    //   t=300: 0       (silent)
+    //
+    // Squaring makes both ends much quieter while keeping the peak at 100 %.
+    // The HPF path is NOT used for transmitted audio (it would choke voice
+    // at 5 kHz). The bypass path (full‑range) runs the entire session so
+    // users can hear each other clearly until the gain naturally fades out.
+    const raw = Math.sin((clamped / TOTAL_DURATION_S) * Math.PI);
+    const envelopeGain = clamped >= TOTAL_DURATION_S ? 0 : raw * raw;
 
     // ── Route gain to the audio graph ─────────────────────────────────────
-    if (bypassGainNodeRef.current && hpfGainNodeRef.current) {
-      // HPF path activates at 70 % (210 s) for the ethereal fade
-      const useHpf = clamped >= TOTAL_DURATION_S * 0.7;
-      const ctx = getCtx();
-      if (useHpf) {
-        bypassGainNodeRef.current.gain.setValueAtTime(0, ctx.currentTime);
-        hpfGainNodeRef.current.gain.setValueAtTime(envelopeGain, ctx.currentTime);
-      } else {
-        bypassGainNodeRef.current.gain.setValueAtTime(envelopeGain, ctx.currentTime);
-        hpfGainNodeRef.current.gain.setValueAtTime(0, ctx.currentTime);
-      }
+    const ctx = getCtx();
+    if (bypassGainNodeRef.current) {
+      bypassGainNodeRef.current.gain.setValueAtTime(envelopeGain, ctx.currentTime);
+    }
+    // Keep the HPF gain at 0 — it's not used for the transmitted path.
+    if (hpfGainNodeRef.current) {
+      hpfGainNodeRef.current.gain.setValueAtTime(0, ctx.currentTime);
     }
 
     // ── Push state for the UI ─────────────────────────────────────────────
     const pct = Math.round(envelopeGain * 100);
     setIntensity(pct);
-    setSystemGainDb(pct <= 0 ? -100 : Math.round(20 * Math.log10(envelopeGain)));
+    // Expose dB with a −40 dB floor (displayed as "−40 dB" below that threshold)
+    setSystemGainDb(pct <= 0 ? -40 : Math.max(-40, Math.round(20 * Math.log10(envelopeGain))));
   }, [getCtx]);
 
   // ── Stage runners ────────────────────────────────────────────────────────
